@@ -354,7 +354,8 @@ public static class RecoveryAndDetailLayoutHelper
         string? warningText,
         double availableContentWidth,
         bool currentlyCompact,
-        double scale = 1.0)
+        double scale = 1.0,
+        bool measuredLayoutIsCurrent = true)
     {
         double s = scale > 0.5 ? scale : 1.0;
         double safeDescH = descHeight > 0 ? descHeight : 52.0;
@@ -364,14 +365,26 @@ public static class RecoveryAndDetailLayoutHelper
             ? tabContentHeight
             : Math.Max(0.0, windowHeight - safeDescH - safeFooterH - 64.0);
 
-        // コンパクト中は非表示タブ上の Bounds.Height が 0 になり得るため、警告文行数から安定推定する
+        // v2.6.45 (P2-01): 警告文や詳細欄の変更直後 (measuredLayoutIsCurrent == false) は
+        // 変更前の古い Bounds.Height を採用せず最新テキストからの推定高さを優先し、
+        // レイアウト計測完了後 (measuredLayoutIsCurrent == true) に実測 Bounds.Height で確定する。
         double estimatedWarnH = EstimateWrappedTextHeightDip(warningText, availableContentWidth, minHeight: 24.0, maxHeight: 84.0);
-        double warnH = currentlyCompact
-            ? Math.Max(measuredWarningHeight > 12.0 ? Math.Min(84.0, measuredWarningHeight) : 0.0, estimatedWarnH)
-            : Math.Clamp(measuredWarningHeight > 12.0 ? measuredWarningHeight : estimatedWarnH, 24.0, 84.0);
+        double warnH;
+        if (!measuredLayoutIsCurrent)
+        {
+            warnH = estimatedWarnH;
+        }
+        else if (currentlyCompact)
+        {
+            warnH = Math.Max(measuredWarningHeight > 12.0 ? Math.Min(84.0, measuredWarningHeight) : 0.0, estimatedWarnH);
+        }
+        else
+        {
+            warnH = Math.Clamp(measuredWarningHeight > 12.0 ? measuredWarningHeight : estimatedWarnH, 24.0, 84.0);
+        }
 
         double detailStripH = isDetailVisible
-            ? Math.Clamp(measuredDetailHeight > 12.0 ? measuredDetailHeight : 36.0, 28.0, 48.0) + 6.0
+            ? Math.Clamp((measuredLayoutIsCurrent && measuredDetailHeight > 12.0) ? measuredDetailHeight : 36.0, 28.0, 48.0) + 6.0
             : 0.0;
 
         // GridSplitter(4) + 上下余白(12) + 警告欄の実高 + 詳細欄の実高 (ただし最低 detail 枠 54 DIP を考慮)
@@ -492,5 +505,36 @@ public static class RecoveryAndDetailLayoutHelper
         if (!string.IsNullOrWhiteSpace(selectedCandidateDetail))
             return (true, selectedCandidateDetail.Trim());
         return (false, "");
+    }
+
+    /// <summary>
+    /// v2.6.45 (P2-02): 個別再検証が失敗した際、対象エントリ ID の古い検証キャッシュを確実に無効化する。
+    /// </summary>
+    public static bool InvalidateInspectionCacheOnSingleFailure<TStatus>(
+        IDictionary<string, TStatus> liveStatusCache,
+        string? failedEntryId)
+    {
+        if (liveStatusCache == null || string.IsNullOrWhiteSpace(failedEntryId)) return false;
+        return liveStatusCache.Remove(failedEntryId);
+    }
+
+    /// <summary>
+    /// v2.6.45 (P2-02): 一括再検証が失敗または部分失敗した際、最新検証に成功していない
+    /// 対象エントリ ID の古い検証キャッシュをすべて無効化する。
+    /// </summary>
+    public static int InvalidateInspectionCacheOnBatchFailure<TStatus>(
+        IDictionary<string, TStatus> liveStatusCache,
+        IEnumerable<string> targetEntryIds,
+        IReadOnlySet<string>? verifiedEntryIds = null)
+    {
+        if (liveStatusCache == null || targetEntryIds == null) return 0;
+        int removed = 0;
+        foreach (string id in targetEntryIds)
+        {
+            if (string.IsNullOrWhiteSpace(id)) continue;
+            if (verifiedEntryIds != null && verifiedEntryIds.Contains(id)) continue;
+            if (liveStatusCache.Remove(id)) removed++;
+        }
+        return removed;
     }
 }

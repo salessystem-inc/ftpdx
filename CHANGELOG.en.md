@@ -1,3 +1,17 @@
+## [2.6.45] - 2026-12-27
+
+### Fix Avalonia Post-Text-Change Layout Measurement Timing & Stale Inspection Cache Invalidation on Failure (GUI P2×2, Core Engine Untouched)
+- **P2-01 Eliminate Stale Pre-Layout Height Readings After Avalonia Warning/Detail Changes (`ThemePalette.cs` / `DesktopDialogs.cs`)**:
+  - Added `measuredLayoutIsCurrent` parameter to `RecoveryAndDetailLayoutHelper.ComputeAvaloniaRecoveryPaneLayout()` so immediate text/visibility updates never trust stale pre-layout `Bounds.Height` values and instead use fresh wrapped-text estimates until Avalonia finishes measuring.
+  - Wired coalesced post-layout `Dispatcher.UIThread.Post(..., DispatcherPriority.Background)` plus `SizeChanged` listeners on `hintScroll`, `lblHint`, `selectedPendingDetail`, `descScroll`, `actionWrap`, and `tabs` (with close/re-entrancy guards and the existing 12 DIP hysteresis band).
+- **P2-02 Invalidate Stale Cached Inspection Results on Single & Batch Inspection Failure (`ThemePalette.cs` / `DesktopDialogs.cs` / `MainForm.cs`)**:
+  - Added `InvalidateInspectionCacheOnSingleFailure()` and `InvalidateInspectionCacheOnBatchFailure()` to `RecoveryAndDetailLayoutHelper`.
+  - Updated both WinForms (`MainForm.cs`) and Avalonia (`DesktopDialogs.cs`) so single inspection failures invalidate only the failed entry's `batchLiveStatuses` entry (without overwriting another selected entry's view) and batch failures invalidate all unverified targets, immediately syncing candidates, details, warnings, and action buttons so deselect/reselect never resurrects pre-failure status.
+- **Added Regression Tests (962 -> 964 Core Tests, 43 -> 44 Windows Tests)**:
+  - Core: non-resize short↔long warning compact switch ignoring stale pre-layout height + delayed measurement confirmation, plus single/batch/partial inspection failure cache invalidation & retry recovery tests.
+  - Windows (`FTPDX.Tests`): real-HWND end-to-end test covering single failure invalidation, deselect/reselect non-resurrection, non-overwrite of another selected entry, batch failure invalidation, and retry recovery.
+- **Core / Transfer Engine Unchanged**: `FtpTransferEngine.cs`, `RemoteStorageClients.cs`, and `TransferPerformanceEngine.cs` are byte-identical to v2.6.44 / v2.6.42 (`FtpTransferEngine.cs` untouched since v2.6.34); Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.44] - 2026-12-27
 
 ### Create Real Win32 `ListView` HWND for Selection Event Regression Test (962 Core + 43 Windows Tests, Core Engine Untouched)

@@ -1,3 +1,17 @@
+## [2.6.45] - 2026-12-27
+
+### Avalonia 警告文変更後の遅延レイアウト再計測＆再検証失敗時の古い検証キャッシュ完全無効化（GUI P2×2 解消・Core エンジン非変更）
+- **P2-01 Avalonia 警告文・詳細欄変更直後の古い高さ誤参照の解消 (`ThemePalette.cs` / `DesktopDialogs.cs`)**:
+  - `RecoveryAndDetailLayoutHelper.ComputeAvaloniaRecoveryPaneLayout()` に `measuredLayoutIsCurrent` 引数を追加し、警告文・詳細欄の変更直後（Avalonia レイアウト計測完了前）は変更前の古い `Bounds.Height` を参照せず最新テキスト推定高を優先するよう修正。
+  - `DesktopDialogs.cs` に遅延ポスト（`Dispatcher.UIThread.Post(..., DispatcherPriority.Background)`＋合流フラグ `postLayoutSyncQueued`＋クローズガード）と `hintScroll` / `lblHint` / `selectedPendingDetail` / `descScroll` / `actionWrap` / `tabs` の `SizeChanged` 監視を追加し、既存の 12 DIP ヒステリシス・再帰ガードを維持したまま最新計測値へ追従。
+- **P2-02 個別／一括再検証失敗時の古い検証キャッシュ無効化 (`ThemePalette.cs` / `DesktopDialogs.cs` / `MainForm.cs`)**:
+  - `RecoveryAndDetailLayoutHelper.InvalidateInspectionCacheOnSingleFailure()` / `InvalidateInspectionCacheOnBatchFailure()` を追加。
+  - Windows (`MainForm.cs`)・Avalonia (`DesktopDialogs.cs`) 双方で、個別再検証失敗時は対象エントリ ID のみ、一括再検証失敗時は未検証の対象全エントリ ID の `batchLiveStatuses` を確実に無効化。同一エントリ選択中なら候補一覧・警告／詳細・操作ボタンを即座に未検証へ同期し、再選択しても失敗前の検証結果が復活しないよう修正（別エントリ選択中は画面非上書き）。
+- **回帰テスト追加（Core 962 → 964 件、Windows 固有 43 → 44 件）**:
+  - Core: ウィンドウサイズ不変のまま短文↔長文警告切替時に古い `measuredWarningHeight` を無視してコンパクト切替・通常復帰・遅延計測反映を確認する試験、および個別／一括／部分再検証失敗キャッシュ無効化・非上書き・再成功復帰試験を追加。
+  - Windows (`FTPDX.Tests`): 実 Win32 HWND 上での個別再検証失敗→選択解除・再選択での非復活→別エントリ非上書き→一括失敗無効化→再成功復帰の一連フローを検証。
+- **Core・転送エンジン非変更確認**: `FtpTransferEngine.cs`・`RemoteStorageClients.cs`・`TransferPerformanceEngine.cs` は v2.6.44 / v2.6.42 とバイト単位で完全一致（`FtpTransferEngine.cs` は v2.6.34 以降非変更）。Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.44] - 2026-12-27
 
 ### WinForms `ListView` 実 HWND 生成による選択イベント検証修正（Core 962 件＋Windows 43 件全合格対応・Core エンジン非変更）

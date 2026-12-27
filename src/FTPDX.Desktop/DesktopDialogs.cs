@@ -1005,10 +1005,21 @@ internal static class DesktopDialogs
             actionWrap.Children.Add(b);
         }
 
-        Action? syncRecoveryResponsiveLayout = null;
+        Action<bool>? syncRecoveryResponsiveLayout = null;
+        Action? schedulePostLayoutRecoverySync = null;
+        void NotifyRecoveryTextOrVisibilityChanged()
+        {
+            syncRecoveryResponsiveLayout?.Invoke(false);
+            schedulePostLayoutRecoverySync?.Invoke();
+        }
         void UpdateHintForEntry(UploadJournalEntry? sel, FtpTransferEngine.RecoveryRemoteStatus? st)
         {
-            if (sel == null) { lblHint.Text = T("recovery.none"); return; }
+            if (sel == null)
+            {
+                lblHint.Text = T("recovery.none");
+                NotifyRecoveryTextOrVisibilityChanged();
+                return;
+            }
             bool jaUi = string.Equals(LocalizationManager.CurrentCode, "ja", StringComparison.OrdinalIgnoreCase);
             string reasonDesc = AutoRecovery2Classifier.DescribeManualReviewReason(sel.ManualReviewReasonCode, jaUi);
             string priorStr = sel.PriorStateBeforeManualReview.HasValue ? $" / 元工程={sel.PriorStateBeforeManualReview.Value}" : "";
@@ -1023,7 +1034,7 @@ internal static class DesktopDialogs
                 ? $"\n[サーバー保持済みの旧補助候補: {retainedPathCnt}件 / 公開Web要注意: {webSensCnt}件 — AI診断ログをコピーして詳細確認・手動整理してください]"
                 : "";
             lblHint.Text = $"{sel.State}{priorStr} | {sel.ManualReviewReasonCode}: {reasonDesc} {liveStr}\n{blockStr}{retainedLine}";
-            syncRecoveryResponsiveLayout?.Invoke();
+            NotifyRecoveryTextOrVisibilityChanged();
         }
 
         void RefreshButtons()
@@ -1081,7 +1092,7 @@ internal static class DesktopDialogs
             }
             refreshRetainedHistoryUi?.Invoke(null);
             syncPendingSelectedDetail?.Invoke();
-            syncRecoveryResponsiveLayout?.Invoke();
+            NotifyRecoveryTextOrVisibilityChanged();
             RefreshButtons();
         }
 
@@ -1107,7 +1118,7 @@ internal static class DesktopDialogs
             {
                 // v2.6.43 (P2-02): 選択解除時に旧警告・旧検証状態を残さずクリアする
                 lblHint.Text = entries.Count == 0 ? T("recovery.none") : T("recovery.inspect_hint");
-                syncRecoveryResponsiveLayout?.Invoke();
+                NotifyRecoveryTextOrVisibilityChanged();
             }
             syncPendingSelectedDetail?.Invoke();
             RefreshButtons();
@@ -1156,10 +1167,10 @@ internal static class DesktopDialogs
         btnInspectAll.Click += async (_, _) =>
         {
             if (entries.Count == 0) return;
+            var snap = entries.ToList();
             busy = true; RefreshButtons();
             try
             {
-                var snap = entries.ToList();
                 var inspectedMap = await engine.InspectAllPendingRecoveryEntriesAsync(
                     snap,
                     (done, tot, path) => Avalonia.Threading.Dispatcher.UIThread.Post(() => lblHint.Text = $"[{done}/{tot}] サーバー状態を再検証中... {path}"),
@@ -1190,11 +1201,34 @@ internal static class DesktopDialogs
                     lblHint.Text = entries.Count == 0 ? T("recovery.none") : T("recovery.batch_inspect_done", inspectedMap.Count);
                 }
                 syncPendingSelectedDetail?.Invoke();
-                syncRecoveryResponsiveLayout?.Invoke();
+                NotifyRecoveryTextOrVisibilityChanged();
                 log($"[Auto-Recovery 2.1] {T("recovery.batch_inspect_done", inspectedMap.Count)}");
             }
             catch (Exception ex)
             {
+                // v2.6.45 (P2-02): 一括再検証失敗時は対象全エントリの古い検証キャッシュを無効化し、
+                // 現在の選択対象が未検証になった場合は候補一覧・警告・詳細・操作ボタンを未検証状態へ同期する。
+                RecoveryAndDetailLayoutHelper.InvalidateInspectionCacheOnBatchFailure(
+                    batchLiveStatuses, snap.Select(x => x.Id));
+                if (lvEntries.SelectedItem is UploadJournalEntry curSel)
+                {
+                    if (!batchLiveStatuses.ContainsKey(curSel.Id))
+                    {
+                        lastStatus = null;
+                        candidates.Clear();
+                        UpdateHintForEntry(curSel, null);
+                        syncPendingSelectedDetail?.Invoke();
+                    }
+                }
+                else
+                {
+                    lastStatus = null;
+                    candidates.Clear();
+                    lblHint.Text = entries.Count == 0 ? T("recovery.none") : T("recovery.inspect_hint");
+                    syncPendingSelectedDetail?.Invoke();
+                    NotifyRecoveryTextOrVisibilityChanged();
+                }
+                RefreshButtons();
                 await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
             }
             finally { busy = false; RefreshButtons(); }
@@ -1251,6 +1285,19 @@ internal static class DesktopDialogs
             }
             catch (Exception ex)
             {
+                // v2.6.45 (P2-02): 個別再検証失敗時は対象エントリ ID の古い検証キャッシュを無効化する。
+                // 別エントリへ選択変更されている場合はその画面を上書きせず、同一エントリ選択中のみ画面を未検証へ同期する。
+                RecoveryAndDetailLayoutHelper.InvalidateInspectionCacheOnSingleFailure(batchLiveStatuses, inspectedId);
+                string? currentSelId = (lvEntries.SelectedItem as UploadJournalEntry)?.Id;
+                if (RecoveryAndDetailLayoutHelper.ShouldApplyAsyncInspectionResultToView(inspectedId, currentSelId))
+                {
+                    lastStatus = null;
+                    candidates.Clear();
+                    if (lvEntries.SelectedItem is UploadJournalEntry curSel)
+                        UpdateHintForEntry(curSel, null);
+                    syncPendingSelectedDetail?.Invoke();
+                }
+                RefreshButtons();
                 await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
             }
             finally { busy = false; RefreshButtons(); }
@@ -1419,7 +1466,7 @@ internal static class DesktopDialogs
             selectedPendingDetail.IsVisible = visible;
             if (visChanged)
             {
-                syncRecoveryResponsiveLayout?.Invoke();
+                NotifyRecoveryTextOrVisibilityChanged();
             }
         };
         lvEntries.SelectionChanged += (_, _) =>
@@ -1611,9 +1658,13 @@ internal static class DesktopDialogs
         root.Children.Add(tabs);
 
         bool isSyncingRecoveryLayout = false;
-        void SyncRecoveryResponsiveLayout()
+        bool postLayoutSyncQueued = false;
+        bool dialogClosed = false;
+        dlg.Closed += (_, _) => dialogClosed = true;
+
+        void SyncRecoveryResponsiveLayout(bool measuredLayoutIsCurrent)
         {
-            if (isSyncingRecoveryLayout) return;
+            if (isSyncingRecoveryLayout || dialogClosed) return;
             isSyncingRecoveryLayout = true;
             try
             {
@@ -1622,8 +1673,8 @@ internal static class DesktopDialogs
                 double descH = descScroll.Bounds.Height > 10 ? descScroll.Bounds.Height : 52.0;
                 double footerH = actionWrap.Bounds.Height > 10 ? actionWrap.Bounds.Height : 48.0;
                 double tabBodyH = tabs.Bounds.Height > 40 ? Math.Max(0, tabs.Bounds.Height - 36.0) : 0.0;
-                double warnH = hintScroll.Bounds.Height;
-                double detailH = selectedPendingDetail.IsVisible ? selectedPendingDetail.Bounds.Height : 0.0;
+                double warnH = measuredLayoutIsCurrent ? hintScroll.Bounds.Height : 0.0;
+                double detailH = (measuredLayoutIsCurrent && selectedPendingDetail.IsVisible) ? selectedPendingDetail.Bounds.Height : 0.0;
 
                 var plan = RecoveryAndDetailLayoutHelper.ComputeAvaloniaRecoveryPaneLayout(
                     windowHeight: winH,
@@ -1636,7 +1687,8 @@ internal static class DesktopDialogs
                     warningText: lblHint.Text,
                     availableContentWidth: Math.Max(160.0, winW - 44.0),
                     currentlyCompact: isCompactPendingLayout,
-                    scale: 1.0);
+                    scale: 1.0,
+                    measuredLayoutIsCurrent: measuredLayoutIsCurrent);
 
                 descScroll.MaxHeight = plan.UseCompactTabbedMode ? 44 : 68;
                 if (plan.UseCompactTabbedMode == isCompactPendingLayout) return;
@@ -1688,10 +1740,31 @@ internal static class DesktopDialogs
                 isSyncingRecoveryLayout = false;
             }
         }
+
+        // v2.6.45 (P2-01): 警告文・詳細欄の変更直後の古い Bounds.Height 誤参照を防ぐため、
+        // レイアウト計測完了後に最新 Bounds.Height で 1 回だけ再評価する遅延ポストと SizeChanged 監視を併用する。
+        void SchedulePostLayoutRecoverySync()
+        {
+            if (postLayoutSyncQueued || dialogClosed) return;
+            postLayoutSyncQueued = true;
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                postLayoutSyncQueued = false;
+                if (!dialogClosed) SyncRecoveryResponsiveLayout(measuredLayoutIsCurrent: true);
+            }, Avalonia.Threading.DispatcherPriority.Background);
+        }
+
         syncRecoveryResponsiveLayout = SyncRecoveryResponsiveLayout;
-        dlg.Opened += (_, _) => SyncRecoveryResponsiveLayout();
-        dlg.SizeChanged += (_, _) => SyncRecoveryResponsiveLayout();
-        dlg.ScalingChanged += (_, _) => SyncRecoveryResponsiveLayout();
+        schedulePostLayoutRecoverySync = SchedulePostLayoutRecoverySync;
+        dlg.Opened += (_, _) => SchedulePostLayoutRecoverySync();
+        dlg.SizeChanged += (_, _) => SyncRecoveryResponsiveLayout(measuredLayoutIsCurrent: true);
+        dlg.ScalingChanged += (_, _) => SchedulePostLayoutRecoverySync();
+        hintScroll.SizeChanged += (_, _) => SchedulePostLayoutRecoverySync();
+        lblHint.SizeChanged += (_, _) => SchedulePostLayoutRecoverySync();
+        selectedPendingDetail.SizeChanged += (_, _) => SchedulePostLayoutRecoverySync();
+        descScroll.SizeChanged += (_, _) => SchedulePostLayoutRecoverySync();
+        actionWrap.SizeChanged += (_, _) => SchedulePostLayoutRecoverySync();
+        tabs.SizeChanged += (_, _) => SchedulePostLayoutRecoverySync();
 
         refreshRetainedHistoryUi = (oneShotFreshRunToken) =>
         {

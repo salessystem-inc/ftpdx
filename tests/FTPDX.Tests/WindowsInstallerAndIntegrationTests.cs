@@ -1679,4 +1679,142 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         System.Windows.Forms.Application.DoEvents();
         Assert.Equal(LocalizationManager.T("recovery.inspect_hint"), txtDetail.Text);
     }
+
+    [Fact]
+    public void V2645_WinFormsRecoveryInspectionFailure_InvalidatesCacheAcrossReselect_PreservesOtherSelectedEntry_HandlesBatchFailure_AndRecoversOnRetry()
+    {
+        using var form = new System.Windows.Forms.Form
+        {
+            FormBorderStyle = System.Windows.Forms.FormBorderStyle.Sizable,
+            ClientSize = new System.Drawing.Size(760, 480),
+            Padding = new System.Windows.Forms.Padding(10)
+        };
+        using var lv = new System.Windows.Forms.ListView { Dock = System.Windows.Forms.DockStyle.Fill, View = System.Windows.Forms.View.Details, HideSelection = false };
+        lv.Columns.Add("Path", 200);
+        var lviA = new System.Windows.Forms.ListViewItem("/httpdocs/index.php") { Tag = "entry-A" };
+        var lviB = new System.Windows.Forms.ListViewItem("/httpdocs/config.php") { Tag = "entry-B" };
+        lv.Items.Add(lviA);
+        lv.Items.Add(lviB);
+
+        using var lvCand = new System.Windows.Forms.ListView { Dock = System.Windows.Forms.DockStyle.Bottom, Height = 120, View = System.Windows.Forms.View.Details };
+        lvCand.Columns.Add("Kind", 80);
+        using var txtDetail = new System.Windows.Forms.TextBox { Dock = System.Windows.Forms.DockStyle.Bottom, Multiline = true, ReadOnly = true, Height = 70 };
+        using var btnRestore = new System.Windows.Forms.Button { Dock = System.Windows.Forms.DockStyle.Bottom, Text = "Restore", Enabled = false };
+
+        form.Controls.Add(lv);
+        form.Controls.Add(lvCand);
+        form.Controls.Add(txtDetail);
+        form.Controls.Add(btnRestore);
+
+        _ = form.Handle;
+        _ = lv.Handle;
+        _ = lvCand.Handle;
+        _ = txtDetail.Handle;
+        _ = btnRestore.Handle;
+
+        var batchLiveStatuses = new Dictionary<string, string>(StringComparer.Ordinal);
+        string? currentLiveStatusId = null;
+
+        string? GetSelectedId() => lv.SelectedItems.Count > 0 ? lv.SelectedItems[0].Tag as string : null;
+        void SyncButtons()
+        {
+            string? selId = GetSelectedId();
+            btnRestore.Enabled = selId != null && currentLiveStatusId != null &&
+                                 string.Equals(currentLiveStatusId, selId, StringComparison.Ordinal) &&
+                                 lvCand.Items.Count > 0;
+        }
+        void RenderViewForCurrentSelection()
+        {
+            lvCand.Items.Clear();
+            currentLiveStatusId = null;
+            string? selId = GetSelectedId();
+            if (selId != null)
+            {
+                if (batchLiveStatuses.TryGetValue(selId, out var st))
+                {
+                    currentLiveStatusId = selId;
+                    lvCand.Items.Add(new System.Windows.Forms.ListViewItem($"OLD:{st}"));
+                    txtDetail.Text = $"Verified:{st}";
+                }
+                else
+                {
+                    txtDetail.Text = $"Unverified:{selId}";
+                }
+            }
+            else
+            {
+                txtDetail.Text = LocalizationManager.T("recovery.inspect_hint");
+            }
+            SyncButtons();
+        }
+        lv.SelectedIndexChanged += (_, _) => RenderViewForCurrentSelection();
+
+        // (1) Entry A & Entry B both inspected successfully -> cached & action enabled
+        batchLiveStatuses["entry-A"] = "A-v1";
+        batchLiveStatuses["entry-B"] = "B-v1";
+        lviA.Selected = true;
+        System.Windows.Forms.Application.DoEvents();
+        Assert.True(btnRestore.Enabled);
+        Assert.Equal("Verified:A-v1", txtDetail.Text);
+        Assert.Single(lvCand.Items);
+
+        // (2) Entry A re-inspection fails while A is still selected -> cache invalidated, candidates cleared, Restore disabled!
+        RecoveryAndDetailLayoutHelper.InvalidateInspectionCacheOnSingleFailure(batchLiveStatuses, "entry-A");
+        if (RecoveryAndDetailLayoutHelper.ShouldApplyAsyncInspectionResultToView("entry-A", GetSelectedId()))
+        {
+            RenderViewForCurrentSelection();
+        }
+        Assert.False(btnRestore.Enabled);
+        Assert.Empty(lvCand.Items);
+        Assert.Equal("Unverified:entry-A", txtDetail.Text);
+
+        // (3) Deselect & re-select Entry A -> stale A-v1 MUST NOT resurrect!
+        lviA.Selected = false;
+        System.Windows.Forms.Application.DoEvents();
+        lviA.Selected = true;
+        System.Windows.Forms.Application.DoEvents();
+        Assert.False(btnRestore.Enabled);
+        Assert.Empty(lvCand.Items);
+        Assert.Equal("Unverified:entry-A", txtDetail.Text);
+
+        // (4) Entry A succeeds again, then user starts A re-inspect & switches to Entry B before A fails ->
+        //     A's cache is invalidated, but Entry B's verified screen MUST NOT be overwritten!
+        batchLiveStatuses["entry-A"] = "A-v2";
+        lviA.Selected = false;
+        lviB.Selected = true;
+        System.Windows.Forms.Application.DoEvents();
+        Assert.True(btnRestore.Enabled);
+        Assert.Equal("Verified:B-v1", txtDetail.Text);
+
+        RecoveryAndDetailLayoutHelper.InvalidateInspectionCacheOnSingleFailure(batchLiveStatuses, "entry-A");
+        if (RecoveryAndDetailLayoutHelper.ShouldApplyAsyncInspectionResultToView("entry-A", GetSelectedId()))
+        {
+            RenderViewForCurrentSelection();
+        }
+        Assert.False(batchLiveStatuses.ContainsKey("entry-A"));
+        Assert.True(btnRestore.Enabled);
+        Assert.Equal("Verified:B-v1", txtDetail.Text);
+        Assert.Single(lvCand.Items);
+
+        // (5) Batch inspection fails across [entry-A, entry-B] -> Entry B cache invalidated & screen synced to unverified!
+        RecoveryAndDetailLayoutHelper.InvalidateInspectionCacheOnBatchFailure(batchLiveStatuses, new[] { "entry-A", "entry-B" });
+        if (GetSelectedId() is string activeId && !batchLiveStatuses.ContainsKey(activeId))
+        {
+            RenderViewForCurrentSelection();
+        }
+        Assert.Empty(batchLiveStatuses);
+        Assert.False(btnRestore.Enabled);
+        Assert.Empty(lvCand.Items);
+        Assert.Equal("Unverified:entry-B", txtDetail.Text);
+
+        // (6) Entry B re-inspection succeeds -> Restore re-enables cleanly with fresh result!
+        batchLiveStatuses["entry-B"] = "B-v2";
+        if (RecoveryAndDetailLayoutHelper.ShouldApplyAsyncInspectionResultToView("entry-B", GetSelectedId()))
+        {
+            RenderViewForCurrentSelection();
+        }
+        Assert.True(btnRestore.Enabled);
+        Assert.Equal("Verified:B-v2", txtDetail.Text);
+        Assert.Single(lvCand.Items);
+    }
 }
