@@ -1,3 +1,17 @@
+## [2.6.43] - 2026-12-27
+
+### Align Compact Recovery Threshold With Minimum-First Height Allocation & Sync Async Inspection / Selection State (GUI P2×2, Core Engine Untouched)
+- **P2-01 Consistent Compact Threshold & Minimum-First 3-Pane Height Allocation (`ThemePalette.cs` / `DesktopDialogs.cs`)**:
+  - Updated `DialogLayoutPolicy.ComputeResponsiveRecoveryPaneHeights()` and `RecoveryAndDetailLayoutHelper.ComputeRecoveryPaneLayout()` to reserve practical minimum heights first (72 / 72 / 54 × scale) and distribute only the surplus via 40% / 38% / 22%, guaranteeing all 3 panes meet their minimums whenever normal mode is active (e.g., 198px @ 100% -> 72 / 72 / 54).
+  - Added `ComputeAvaloniaRecoveryPaneLayout()` accounting for actual/estimated warning, detail strip, description, and footer heights with a 12 DIP hysteresis band and re-entrancy guard, re-evaluating layout even when warning/detail visibility changes without window resize.
+- **P2-02 Synchronize Async Inspection Results & Selection State (`ThemePalette.cs` / `DesktopDialogs.cs` / `MainForm.cs`)**:
+  - Added `ShouldApplyAsyncInspectionResultToView()`, `ResolveReloadSelectedEntryIndex()`, and `ResolveCompactPendingRecoveryDetail()`.
+  - Updated both Avalonia (`DesktopDialogs.cs`) and WinForms (`MainForm.cs`) so stale async inspection results for entry A arriving after switching to entry B update cache only without overwriting B's view, deselection clears stale warnings/candidates/details, reload re-selects the same entry ID if still present, and compact subtab switches sync the detail strip.
+- **Added Regression Tests (960 -> 962 Core Tests, 42 -> 43 Windows Tests)**:
+  - Core: exact boundary sweep (`minTotal - 1`, `minTotal`, `minTotal + 1`) across 100%/150%/200%/250%, Avalonia long-warning non-resize compact switch + hysteresis stability, stale async inspection guard, same-ID reload re-selection, and compact subtab detail sync.
+  - Windows (`FTPDX.Tests`): real-HWND height sweep verifying all 3 panes >= 72/72/54 in normal mode + 5-button containment, stale async inspection guard, and deselection clearing on real `ListView`.
+- **Core / Transfer Engine Unchanged**: `FtpTransferEngine.cs`, `RemoteStorageClients.cs`, and `TransferPerformanceEngine.cs` are byte-identical to v2.6.42 (`FtpTransferEngine.cs` untouched since v2.6.34); Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.42] - 2026-12-27
 
 ### Fix S3 Test Method Name (`DeleteFileAsync`) & Refine Physical 200% DPI Test Coordinates (960 Core + 42 Windows Tests)

@@ -208,9 +208,10 @@ public static class DialogLayoutPolicy
     /// 同一 DPI の別解像度モニターへの移動やタスクバー／解像度変更時のみ再クランプを実行するための判定。
     /// </summary>
     /// <summary>
-    /// v2.6.38 (P2-02): 復旧保留確認ダイアログのような複合一覧画面において、利用可能な縦幅に応じて
-    /// 「保留一覧」「復旧候補一覧」「詳細表示」の3領域へ比例配分し、高 DPI (1280x720@200%等) でも
-    /// 復旧候補一覧の高さが 0 に潰れない最小保証高さを確保しつつ、広画面では快適な既存比率を維持する。
+    /// v2.6.38 / v2.6.43 (P2-01): 復旧保留確認ダイアログの3領域（保留一覧・復旧候補一覧・詳細表示）の
+    /// 高さを算出する。3領域の合計実用最低高 (72+72+54=198 * scale) 以上ある通常表示域では
+    /// まず各領域の最低高を確実に確保し、余剰領域のみを既存比率 (40%/38%/22%) で配分することで、
+    /// 通常表示と判定された際にいずれの領域も最低高を下回らないことを保証する。
     /// </summary>
     public static (int EntriesHeight, int CandidatesHeight, int DetailHeight) ComputeResponsiveRecoveryPaneHeights(
         int availableBodyHeight,
@@ -232,11 +233,28 @@ public static class DialogLayoutPolicy
             return (usable - desiredCand - desiredDetail, desiredCand, desiredDetail);
         }
 
-        // 狭縦幅・高DPI環境: 実利用可能高 usable を過大見積もりせず 40% / 38% / 22% で比例配分する
-        int detailH = Math.Min(desiredDetail, (int)Math.Round(usable * 0.22));
-        int candH = Math.Min(desiredCand, (int)Math.Round(usable * 0.38));
-        int entriesH = Math.Max(0, usable - candH - detailH);
-        return (entriesH, candH, detailH);
+        int minEntries = (int)Math.Round(72 * s);
+        int minCand = (int)Math.Round(72 * s);
+        int minDetail = (int)Math.Round(54 * s);
+        int minTotal = minEntries + minCand + minDetail;
+
+        if (usable >= minTotal)
+        {
+            // v2.6.43 (P2-01): 最低高さを先に確保し、余剰領域を既存比率 (40%/38%/22%) で配分する
+            int surplus = usable - minTotal;
+            int addDetail = Math.Min(Math.Max(0, desiredDetail - minDetail), (int)Math.Round(surplus * 0.22));
+            int addCand = Math.Min(Math.Max(0, desiredCand - minCand), (int)Math.Round(surplus * 0.38));
+            int detailH = minDetail + addDetail;
+            int candH = minCand + addCand;
+            int entriesH = usable - candH - detailH;
+            return (entriesH, candH, detailH);
+        }
+
+        // minTotal 未満（呼び出し元がコンパクト表示へ移行しない直接呼び出し向けフォールバック）
+        int fallbackDetailH = Math.Min(desiredDetail, (int)Math.Round(usable * 0.22));
+        int fallbackCandH = Math.Min(desiredCand, (int)Math.Round(usable * 0.38));
+        int fallbackEntriesH = Math.Max(0, usable - fallbackCandH - fallbackDetailH);
+        return (fallbackEntriesH, fallbackCandH, fallbackDetailH);
     }
 
     public static bool HasMonitorOrWorkAreaChanged(
@@ -274,6 +292,15 @@ public static class RecoveryAndDetailLayoutHelper
     /// 3領域（保留一覧・復旧候補一覧・詳細表示）のそれぞれに実用的な最小高さを確保できる場合は通常表示、
     /// 確保できない極小画面／高 DPI 環境（例: 1280x720@200%・250%）のみコンパクトタブ切替表示を返す。
     /// </summary>
+    public static (int MinEntries, int MinCandidates, int MinDetail, int MinTotal) GetPracticalMinimumRecoveryHeights(double scale = 1.0)
+    {
+        double s = scale > 0.5 ? scale : 1.0;
+        int minEntries = (int)Math.Round(72 * s);
+        int minCand = (int)Math.Round(72 * s);
+        int minDetail = (int)Math.Round(54 * s);
+        return (minEntries, minCand, minDetail, minEntries + minCand + minDetail);
+    }
+
     public static RecoveryPaneLayoutPlan ComputeRecoveryPaneLayout(
         int availableBodyHeight,
         int headerAndChromeHeight,
@@ -281,10 +308,7 @@ public static class RecoveryAndDetailLayoutHelper
     {
         double s = scale > 0.5 ? scale : 1.0;
         int usable = Math.Max(0, availableBodyHeight - Math.Max(0, headerAndChromeHeight));
-        int minPracticalEntries = (int)Math.Round(72 * s);
-        int minPracticalCandidates = (int)Math.Round(72 * s);
-        int minPracticalDetail = (int)Math.Round(54 * s);
-        int minThreePaneTotal = minPracticalEntries + minPracticalCandidates + minPracticalDetail;
+        var (minEntries, minCand, minDetail, minThreePaneTotal) = GetPracticalMinimumRecoveryHeights(s);
 
         if (usable < minThreePaneTotal)
         {
@@ -297,11 +321,146 @@ public static class RecoveryAndDetailLayoutHelper
 
         var (eH, cH, dH) = DialogLayoutPolicy.ComputeResponsiveRecoveryPaneHeights(
             availableBodyHeight, headerAndChromeHeight, s);
+        // 念のため配分後の各領域個別高さも最低実用高さを満たすことを検証する
+        if (eH < minEntries || cH < minCand || dH < minDetail)
+        {
+            return new RecoveryPaneLayoutPlan(
+                UseCompactTabbedMode: true,
+                EntriesHeight: usable,
+                CandidatesHeight: usable,
+                DetailHeight: usable);
+        }
+
         return new RecoveryPaneLayoutPlan(
             UseCompactTabbedMode: false,
             EntriesHeight: eH,
             CandidatesHeight: cH,
             DetailHeight: dH);
+    }
+
+    /// <summary>
+    /// v2.6.43 (P2-01): Avalonia 版復旧保留確認画面向けに、タブ本体高さ・上部説明・警告文・選択行詳細・
+    /// フッター操作領域の実高さ（およびコンパクト表示中の警告／詳細テキスト長からの推定高さ）を反映し、
+    /// ヒステリシス付きで通常 3 領域表示とコンパクトサブタブ表示を安定判定する。
+    /// </summary>
+    public static RecoveryPaneLayoutPlan ComputeAvaloniaRecoveryPaneLayout(
+        double windowHeight,
+        double tabContentHeight,
+        double descHeight,
+        double footerHeight,
+        double measuredWarningHeight,
+        double measuredDetailHeight,
+        bool isDetailVisible,
+        string? warningText,
+        double availableContentWidth,
+        bool currentlyCompact,
+        double scale = 1.0)
+    {
+        double s = scale > 0.5 ? scale : 1.0;
+        double safeDescH = descHeight > 0 ? descHeight : 52.0;
+        double safeFooterH = footerHeight > 0 ? footerHeight : 48.0;
+        // タブヘッダー・ルート余白 (~60 DIP) を差し引いたタブ内利用可能高さ
+        double effectiveTabBodyH = tabContentHeight > 20.0
+            ? tabContentHeight
+            : Math.Max(0.0, windowHeight - safeDescH - safeFooterH - 64.0);
+
+        // コンパクト中は非表示タブ上の Bounds.Height が 0 になり得るため、警告文行数から安定推定する
+        double estimatedWarnH = EstimateWrappedTextHeightDip(warningText, availableContentWidth, minHeight: 24.0, maxHeight: 84.0);
+        double warnH = currentlyCompact
+            ? Math.Max(measuredWarningHeight > 12.0 ? Math.Min(84.0, measuredWarningHeight) : 0.0, estimatedWarnH)
+            : Math.Clamp(measuredWarningHeight > 12.0 ? measuredWarningHeight : estimatedWarnH, 24.0, 84.0);
+
+        double detailStripH = isDetailVisible
+            ? Math.Clamp(measuredDetailHeight > 12.0 ? measuredDetailHeight : 36.0, 28.0, 48.0) + 6.0
+            : 0.0;
+
+        // GridSplitter(4) + 上下余白(12) + 警告欄の実高 + 詳細欄の実高 (ただし最低 detail 枠 54 DIP を考慮)
+        double nonListChromeH = 16.0 + Math.Max(54.0, warnH) + detailStripH;
+        // 境界付近での頻繁なフリッカーを防ぐ 12 DIP ヒステリシス (コンパクト→通常復帰時のみ +12 DIP 余裕を要求)
+        double hysteresis = currentlyCompact ? 12.0 : 0.0;
+        int minListPairH = (int)Math.Round((72.0 + 72.0) * s);
+        int remainingForTwoLists = (int)Math.Floor(effectiveTabBodyH - nonListChromeH);
+
+        if (remainingForTwoLists < minListPairH + (int)Math.Round(hysteresis))
+        {
+            int singlePaneH = Math.Max(0, (int)Math.Floor(effectiveTabBodyH));
+            return new RecoveryPaneLayoutPlan(
+                UseCompactTabbedMode: true,
+                EntriesHeight: singlePaneH,
+                CandidatesHeight: singlePaneH,
+                DetailHeight: singlePaneH);
+        }
+
+        int halfH = remainingForTwoLists / 2;
+        return new RecoveryPaneLayoutPlan(
+            UseCompactTabbedMode: false,
+            EntriesHeight: remainingForTwoLists - halfH,
+            CandidatesHeight: halfH,
+            DetailHeight: (int)Math.Round(Math.Max(54.0, warnH) + detailStripH));
+    }
+
+    internal static double EstimateWrappedTextHeightDip(string? text, double availableWidthDip, double minHeight, double maxHeight)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return minHeight;
+        double safeW = availableWidthDip > 120.0 ? availableWidthDip : 480.0;
+        double charsPerLine = Math.Max(16.0, safeW / 9.5);
+        int totalLines = 0;
+        foreach (string rawLine in text.Replace("\r\n", "\n").Split('\n'))
+        {
+            int len = 0;
+            foreach (char ch in rawLine)
+            {
+                len += ch > 0x7F ? 2 : 1; // 全角を幅2相当で概算
+            }
+            totalLines += Math.Max(1, (int)Math.Ceiling(len / charsPerLine));
+        }
+        double est = totalLines * 19.0 + 10.0;
+        return Math.Clamp(est, minHeight, maxHeight);
+    }
+
+    /// <summary>
+    /// v2.6.43 (P2-02): 非同期再検証完了時に、結果が現在選択中のエントリ ID と一致するか判定する。
+    /// 不一致の場合はキャッシュのみ更新し、画面上の復旧候補・警告・詳細を上書きしない。
+    /// </summary>
+    public static bool ShouldApplyAsyncInspectionResultToView(string? inspectedEntryId, string? currentSelectedEntryId)
+        => !string.IsNullOrWhiteSpace(inspectedEntryId) &&
+           !string.IsNullOrWhiteSpace(currentSelectedEntryId) &&
+           string.Equals(inspectedEntryId, currentSelectedEntryId, StringComparison.Ordinal);
+
+    /// <summary>
+    /// v2.6.43 (P2-02): 復旧一覧の再読み込み後、以前選択していたエントリ ID が残存していれば同一 ID の
+    /// インデックスを返し、消失していれば先頭 (空なら -1) を返す。
+    /// </summary>
+    public static int ResolveReloadSelectedEntryIndex(IReadOnlyList<string> newEntryIds, string? previousSelectedEntryId)
+    {
+        if (newEntryIds == null || newEntryIds.Count == 0) return -1;
+        if (!string.IsNullOrWhiteSpace(previousSelectedEntryId))
+        {
+            for (int i = 0; i < newEntryIds.Count; i++)
+            {
+                if (string.Equals(newEntryIds[i], previousSelectedEntryId, StringComparison.Ordinal))
+                    return i;
+            }
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// v2.6.43 (P2-02): コンパクトサブタブのアクティブタブと選択状態に応じて表示すべき詳細テキストを決定する。
+    /// </summary>
+    public static (bool IsVisible, string Text) ResolveCompactPendingRecoveryDetail(
+        int activeCompactSubTabIndex,
+        bool preferCandidate,
+        string? selectedEntryDetail,
+        string? selectedCandidateDetail)
+    {
+        bool effectivePreferCand = activeCompactSubTabIndex switch
+        {
+            0 => false, // 保留一覧サブタブ
+            1 => true,  // 復旧候補サブタブ
+            _ => preferCandidate
+        };
+        return ResolvePendingRecoveryDetail(effectivePreferCand, selectedEntryDetail, selectedCandidateDetail);
     }
 
     /// <summary>

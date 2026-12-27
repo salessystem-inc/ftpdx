@@ -1005,6 +1005,7 @@ internal static class DesktopDialogs
             actionWrap.Children.Add(b);
         }
 
+        Action? syncRecoveryResponsiveLayout = null;
         void UpdateHintForEntry(UploadJournalEntry? sel, FtpTransferEngine.RecoveryRemoteStatus? st)
         {
             if (sel == null) { lblHint.Text = T("recovery.none"); return; }
@@ -1022,6 +1023,7 @@ internal static class DesktopDialogs
                 ? $"\n[サーバー保持済みの旧補助候補: {retainedPathCnt}件 / 公開Web要注意: {webSensCnt}件 — AI診断ログをコピーして詳細確認・手動整理してください]"
                 : "";
             lblHint.Text = $"{sel.State}{priorStr} | {sel.ManualReviewReasonCode}: {reasonDesc} {liveStr}\n{blockStr}{retainedLine}";
+            syncRecoveryResponsiveLayout?.Invoke();
         }
 
         void RefreshButtons()
@@ -1051,6 +1053,7 @@ internal static class DesktopDialogs
         Action? syncPendingSelectedDetail = null;
         async Task ReloadEntriesAsync()
         {
+            string? prevSelectedId = (lvEntries.SelectedItem as UploadJournalEntry)?.Id;
             batchLiveStatuses.Clear();
             entries.Clear();
             candidates.Clear();
@@ -1060,11 +1063,16 @@ internal static class DesktopDialogs
             {
                 var latest = await engine.GetPendingRecoveryEntriesAsync();
                 foreach (var e in latest) entries.Add(e);
-                if (entries.Count > 0) lvEntries.SelectedIndex = 0;
-                else
+                int nextIdx = RecoveryAndDetailLayoutHelper.ResolveReloadSelectedEntryIndex(
+                    entries.Select(x => x.Id).ToList(), prevSelectedId);
+                lvEntries.SelectedIndex = nextIdx;
+                if (nextIdx < 0)
                 {
-                    lvEntries.SelectedIndex = -1;
                     lblHint.Text = T("recovery.none");
+                }
+                else if (lvEntries.SelectedItem is UploadJournalEntry nextSel)
+                {
+                    UpdateHintForEntry(nextSel, null);
                 }
             }
             catch (Exception ex)
@@ -1073,6 +1081,7 @@ internal static class DesktopDialogs
             }
             refreshRetainedHistoryUi?.Invoke(null);
             syncPendingSelectedDetail?.Invoke();
+            syncRecoveryResponsiveLayout?.Invoke();
             RefreshButtons();
         }
 
@@ -1094,6 +1103,13 @@ internal static class DesktopDialogs
                 }
                 UpdateHintForEntry(sel, lastStatus);
             }
+            else
+            {
+                // v2.6.43 (P2-02): 選択解除時に旧警告・旧検証状態を残さずクリアする
+                lblHint.Text = entries.Count == 0 ? T("recovery.none") : T("recovery.inspect_hint");
+                syncRecoveryResponsiveLayout?.Invoke();
+            }
+            syncPendingSelectedDetail?.Invoke();
             RefreshButtons();
         };
 
@@ -1151,17 +1167,30 @@ internal static class DesktopDialogs
                 batchLiveStatuses.Clear();
                 foreach (var kv in inspectedMap) batchLiveStatuses[kv.Key] = kv.Value;
 
-                if (lvEntries.SelectedItem is UploadJournalEntry sel && batchLiveStatuses.TryGetValue(sel.Id, out var selSt))
+                if (lvEntries.SelectedItem is UploadJournalEntry sel)
                 {
-                    lastStatus = selSt;
-                    candidates.Clear();
-                    foreach (var c in selSt.Candidates) candidates.Add(c);
-                    UpdateHintForEntry(sel, selSt);
+                    if (batchLiveStatuses.TryGetValue(sel.Id, out var selSt))
+                    {
+                        lastStatus = selSt;
+                        candidates.Clear();
+                        foreach (var c in selSt.Candidates) candidates.Add(c);
+                        UpdateHintForEntry(sel, selSt);
+                    }
+                    else
+                    {
+                        lastStatus = null;
+                        candidates.Clear();
+                        UpdateHintForEntry(sel, null);
+                    }
                 }
                 else
                 {
-                    lblHint.Text = T("recovery.batch_inspect_done", inspectedMap.Count);
+                    lastStatus = null;
+                    candidates.Clear();
+                    lblHint.Text = entries.Count == 0 ? T("recovery.none") : T("recovery.batch_inspect_done", inspectedMap.Count);
                 }
+                syncPendingSelectedDetail?.Invoke();
+                syncRecoveryResponsiveLayout?.Invoke();
                 log($"[Auto-Recovery 2.1] {T("recovery.batch_inspect_done", inspectedMap.Count)}");
             }
             catch (Exception ex)
@@ -1202,14 +1231,23 @@ internal static class DesktopDialogs
         btnInspect.Click += async (_, _) =>
         {
             if (lvEntries.SelectedItem is not UploadJournalEntry entry) return;
+            string inspectedId = entry.Id;
             busy = true; RefreshButtons();
             try
             {
-                lastStatus = await engine.InspectRecoveryEntryAsync(entry, CancellationToken.None);
-                batchLiveStatuses[entry.Id] = lastStatus;
-                candidates.Clear();
-                foreach (var c in lastStatus.Candidates) candidates.Add(c);
-                UpdateHintForEntry(entry, lastStatus);
+                var inspectedStatus = await engine.InspectRecoveryEntryAsync(entry, CancellationToken.None);
+                batchLiveStatuses[inspectedId] = inspectedStatus;
+                // v2.6.43 (P2-02): 非同期再検証中に別エントリへ選択変更された場合は
+                // キャッシュのみ更新し、現在の選択対象の表示を上書きしない。
+                string? currentSelId = (lvEntries.SelectedItem as UploadJournalEntry)?.Id;
+                if (RecoveryAndDetailLayoutHelper.ShouldApplyAsyncInspectionResultToView(inspectedId, currentSelId))
+                {
+                    lastStatus = inspectedStatus;
+                    candidates.Clear();
+                    foreach (var c in inspectedStatus.Candidates) candidates.Add(c);
+                    UpdateHintForEntry(entry, inspectedStatus);
+                    syncPendingSelectedDetail?.Invoke();
+                }
             }
             catch (Exception ex)
             {
@@ -1348,7 +1386,20 @@ internal static class DesktopDialogs
             IsVisible = false,
             Child = WrapHeaderInBoundedScroll(lblSelectedPendingFull, maxHeight: 48)
         };
-        // v2.6.41 (P2-03): 保留一覧・候補一覧の共有詳細欄を一元管理し、選択解除・一覧クリア・復旧完了時に古い詳細を確実に消去する。
+        // v2.6.41 / v2.6.43 (P2-02): 極小画面・高DPI (1280x720@200%/250%等) で 3 領域の実用最小高さを確保できない場合のみ
+        // 同一コントロールを無損失でコンパクトサブタブへ切り替える。
+        var compactPendingTabs = new TabControl();
+        var compactEntriesTab = new TabItem { Header = T("recovery.col_path") };
+        var compactCandidatesTab = new TabItem { Header = T("recovery.cand_header").TrimEnd(':', '：') };
+        var compactDetailStack = new StackPanel { Spacing = 6, Margin = new Thickness(2) };
+        var compactDetailTab = new TabItem { Header = T("recovery.col_note"), Content = WrapInBodyScroll(compactDetailStack) };
+        compactPendingTabs.Items.Add(compactEntriesTab);
+        compactPendingTabs.Items.Add(compactCandidatesTab);
+        compactPendingTabs.Items.Add(compactDetailTab);
+
+        bool isCompactPendingLayout = false;
+        // v2.6.41 / v2.6.43 (P2-02): 保留一覧・候補一覧・コンパクトサブタブの共有詳細欄を一元管理し、
+        // 選択解除・一覧クリア・復旧完了・サブタブ切替時に古い詳細を確実に消去・同期する。
         bool preferCandidateDetail = false;
         syncPendingSelectedDetail = () =>
         {
@@ -1358,10 +1409,18 @@ internal static class DesktopDialogs
             string? candText = lvCandidates.SelectedItem is FtpTransferEngine.RecoveryCandidateItem selC
                 ? $"[{selC.Kind}] {selC.RemotePath} ({selC.Existence}, {(selC.Size >= 0 ? ThemePalette.FormatBytes(selC.Size) : "-")})"
                 : null;
-            var (visible, text) = RecoveryAndDetailLayoutHelper.ResolvePendingRecoveryDetail(
-                preferCandidateDetail, entryText, candText);
+            var (visible, text) = isCompactPendingLayout
+                ? RecoveryAndDetailLayoutHelper.ResolveCompactPendingRecoveryDetail(
+                    compactPendingTabs.SelectedIndex, preferCandidateDetail, entryText, candText)
+                : RecoveryAndDetailLayoutHelper.ResolvePendingRecoveryDetail(
+                    preferCandidateDetail, entryText, candText);
+            bool visChanged = selectedPendingDetail.IsVisible != visible;
             lblSelectedPendingFull.Text = text;
             selectedPendingDetail.IsVisible = visible;
+            if (visChanged)
+            {
+                syncRecoveryResponsiveLayout?.Invoke();
+            }
         };
         lvEntries.SelectionChanged += (_, _) =>
         {
@@ -1373,6 +1432,7 @@ internal static class DesktopDialogs
             preferCandidateDetail = lvCandidates.SelectedItem != null;
             syncPendingSelectedDetail();
         };
+        compactPendingTabs.SelectionChanged += (_, _) => syncPendingSelectedDetail();
         syncPendingSelectedDetail();
 
         var centerGrid = new Grid { RowDefinitions = RowDefinitions.Parse("*,Auto,4,*,Auto") };
@@ -1386,17 +1446,6 @@ internal static class DesktopDialogs
         centerGrid.Children.Add(centerSplitter);
         centerGrid.Children.Add(lvCandidates);
         centerGrid.Children.Add(selectedPendingDetail);
-
-        // v2.6.41 (P2-02): 極小画面・高DPI (1280x720@200%/250%等) で 3 領域の実用最小高さを確保できない場合のみ
-        // 同一コントロールを無損失でコンパクトサブタブへ切り替える。
-        var compactPendingTabs = new TabControl();
-        var compactEntriesTab = new TabItem { Header = T("recovery.col_path") };
-        var compactCandidatesTab = new TabItem { Header = T("recovery.cand_header").TrimEnd(':', '：') };
-        var compactDetailStack = new StackPanel { Spacing = 6, Margin = new Thickness(2) };
-        var compactDetailTab = new TabItem { Header = T("recovery.col_note"), Content = WrapInBodyScroll(compactDetailStack) };
-        compactPendingTabs.Items.Add(compactEntriesTab);
-        compactPendingTabs.Items.Add(compactCandidatesTab);
-        compactPendingTabs.Items.Add(compactDetailTab);
 
         var lblRetainedDesc = new TextBlock
         {
@@ -1561,49 +1610,85 @@ internal static class DesktopDialogs
         };
         root.Children.Add(tabs);
 
-        bool isCompactPendingLayout = false;
+        bool isSyncingRecoveryLayout = false;
         void SyncRecoveryResponsiveLayout()
         {
-            double winH = dlg.Bounds.Height > 40 ? dlg.Bounds.Height : (double.IsNaN(dlg.Height) ? 620.0 : dlg.Height);
-            double availTabH = tabs.Bounds.Height > 40 ? Math.Max(0, tabs.Bounds.Height - 36.0) : Math.Max(0, winH - 180.0);
-            var plan = RecoveryAndDetailLayoutHelper.ComputeRecoveryPaneLayout((int)Math.Round(availTabH), 36, 1.0);
-            descScroll.MaxHeight = plan.UseCompactTabbedMode ? 44 : 68;
-            if (plan.UseCompactTabbedMode == isCompactPendingLayout) return;
-            isCompactPendingLayout = plan.UseCompactTabbedMode;
-            if (isCompactPendingLayout)
+            if (isSyncingRecoveryLayout) return;
+            isSyncingRecoveryLayout = true;
+            try
             {
-                centerGrid.Children.Clear();
-                lvEntries.MinHeight = 40;
-                lvCandidates.MinHeight = 40;
-                hintScroll.MaxHeight = double.PositiveInfinity;
-                compactEntriesTab.Content = lvEntries;
-                compactCandidatesTab.Content = lvCandidates;
-                compactDetailStack.Children.Clear();
-                compactDetailStack.Children.Add(hintScroll);
-                compactDetailStack.Children.Add(selectedPendingDetail);
-                tabPending.Content = compactPendingTabs;
+                double winH = dlg.Bounds.Height > 40 ? dlg.Bounds.Height : (double.IsNaN(dlg.Height) ? 620.0 : dlg.Height);
+                double winW = dlg.Bounds.Width > 80 ? dlg.Bounds.Width : (double.IsNaN(dlg.Width) ? 920.0 : dlg.Width);
+                double descH = descScroll.Bounds.Height > 10 ? descScroll.Bounds.Height : 52.0;
+                double footerH = actionWrap.Bounds.Height > 10 ? actionWrap.Bounds.Height : 48.0;
+                double tabBodyH = tabs.Bounds.Height > 40 ? Math.Max(0, tabs.Bounds.Height - 36.0) : 0.0;
+                double warnH = hintScroll.Bounds.Height;
+                double detailH = selectedPendingDetail.IsVisible ? selectedPendingDetail.Bounds.Height : 0.0;
+
+                var plan = RecoveryAndDetailLayoutHelper.ComputeAvaloniaRecoveryPaneLayout(
+                    windowHeight: winH,
+                    tabContentHeight: tabBodyH,
+                    descHeight: descH,
+                    footerHeight: footerH,
+                    measuredWarningHeight: warnH,
+                    measuredDetailHeight: detailH,
+                    isDetailVisible: selectedPendingDetail.IsVisible,
+                    warningText: lblHint.Text,
+                    availableContentWidth: Math.Max(160.0, winW - 44.0),
+                    currentlyCompact: isCompactPendingLayout,
+                    scale: 1.0);
+
+                descScroll.MaxHeight = plan.UseCompactTabbedMode ? 44 : 68;
+                if (plan.UseCompactTabbedMode == isCompactPendingLayout) return;
+                isCompactPendingLayout = plan.UseCompactTabbedMode;
+
+                var preservedEntry = lvEntries.SelectedItem;
+                var preservedCand = lvCandidates.SelectedItem;
+                if (isCompactPendingLayout)
+                {
+                    centerGrid.Children.Clear();
+                    lvEntries.MinHeight = 40;
+                    lvCandidates.MinHeight = 40;
+                    hintScroll.MaxHeight = double.PositiveInfinity;
+                    compactEntriesTab.Content = lvEntries;
+                    compactCandidatesTab.Content = lvCandidates;
+                    compactDetailStack.Children.Clear();
+                    compactDetailStack.Children.Add(hintScroll);
+                    compactDetailStack.Children.Add(selectedPendingDetail);
+                    tabPending.Content = compactPendingTabs;
+                }
+                else
+                {
+                    compactEntriesTab.Content = null;
+                    compactCandidatesTab.Content = null;
+                    compactDetailStack.Children.Clear();
+                    lvEntries.MinHeight = 72;
+                    lvCandidates.MinHeight = 72;
+                    hintScroll.MaxHeight = 84;
+                    Grid.SetRow(lvEntries, 0);
+                    Grid.SetRow(hintScroll, 1);
+                    Grid.SetRow(centerSplitter, 2);
+                    Grid.SetRow(lvCandidates, 3);
+                    Grid.SetRow(selectedPendingDetail, 4);
+                    centerGrid.Children.Add(lvEntries);
+                    centerGrid.Children.Add(hintScroll);
+                    centerGrid.Children.Add(centerSplitter);
+                    centerGrid.Children.Add(lvCandidates);
+                    centerGrid.Children.Add(selectedPendingDetail);
+                    tabPending.Content = centerGrid;
+                }
+                if (preservedEntry != null && entries.Contains((UploadJournalEntry)preservedEntry))
+                    lvEntries.SelectedItem = preservedEntry;
+                if (preservedCand != null && candidates.Contains((FtpTransferEngine.RecoveryCandidateItem)preservedCand))
+                    lvCandidates.SelectedItem = preservedCand;
+                syncPendingSelectedDetail?.Invoke();
             }
-            else
+            finally
             {
-                compactEntriesTab.Content = null;
-                compactCandidatesTab.Content = null;
-                compactDetailStack.Children.Clear();
-                lvEntries.MinHeight = 56;
-                lvCandidates.MinHeight = 56;
-                hintScroll.MaxHeight = 84;
-                Grid.SetRow(lvEntries, 0);
-                Grid.SetRow(hintScroll, 1);
-                Grid.SetRow(centerSplitter, 2);
-                Grid.SetRow(lvCandidates, 3);
-                Grid.SetRow(selectedPendingDetail, 4);
-                centerGrid.Children.Add(lvEntries);
-                centerGrid.Children.Add(hintScroll);
-                centerGrid.Children.Add(centerSplitter);
-                centerGrid.Children.Add(lvCandidates);
-                centerGrid.Children.Add(selectedPendingDetail);
-                tabPending.Content = centerGrid;
+                isSyncingRecoveryLayout = false;
             }
         }
+        syncRecoveryResponsiveLayout = SyncRecoveryResponsiveLayout;
         dlg.Opened += (_, _) => SyncRecoveryResponsiveLayout();
         dlg.SizeChanged += (_, _) => SyncRecoveryResponsiveLayout();
         dlg.ScalingChanged += (_, _) => SyncRecoveryResponsiveLayout();

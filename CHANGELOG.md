@@ -1,3 +1,18 @@
+## [2.6.43] - 2026-12-27
+
+### 復旧保留確認のコンパクト判定／最低高さ配分の完全整合＆非同期再検証・選択状態の完全同期（GUI P2×2 解消・Core エンジン非変更）
+- **P2-01 コンパクト表示判定と 3 領域最低高さ配分の整合 (`ThemePalette.cs` / `DesktopDialogs.cs`)**:
+  - `DialogLayoutPolicy.ComputeResponsiveRecoveryPaneHeights()` および `RecoveryAndDetailLayoutHelper.ComputeRecoveryPaneLayout()` を「最低実用高さ（保留 72 / 候補 72 / 詳細 54 × 倍率）を先に確保し、余剰領域を既存比率（40% / 38% / 22%）で配分」する方式へ統一。100% 表示・利用可能高 198px ちょうどでも `72 / 72 / 54` を保証し、通常 3 領域表示でいずれの領域も最低高を下回らないことを保証。
+  - Avalonia 版向けに `ComputeAvaloniaRecoveryPaneLayout()` を新設し、上部説明・警告文・選択行詳細・フッターの実高さ（およびコンパクト中非表示タブの推定高さ）と 12 DIP ヒステリシス・再帰防止ガードを適用。ウィンドウサイズ変更を伴わない長文警告／詳細欄の表示変化でも即座に再評価。
+- **P2-02 復旧一覧の非同期再検証結果と選択状態の完全同期 (`ThemePalette.cs` / `DesktopDialogs.cs` / `MainForm.cs`)**:
+  - `RecoveryAndDetailLayoutHelper` に `ShouldApplyAsyncInspectionResultToView()`・`ResolveReloadSelectedEntryIndex()`・`ResolveCompactPendingRecoveryDetail()` を追加。
+  - Avalonia (`DesktopDialogs.cs`)・Windows (`MainForm.cs`) 双方で、個別再検証中に別エントリへ選択変更された場合はキャッシュのみ更新して現在選択中の復旧候補・警告・詳細を上書きしないよう修正。
+  - 選択解除時の旧警告（`lblHint` / `txtDetail`）・旧候補・旧詳細の完全消去、一覧再読み込み時の同一エントリ ID 再選択、および Avalonia コンパクトサブタブ切替時の全文詳細同期を統一実装。
+- **回帰テスト追加（Core 960 → 962 件、Windows 固有 42 → 43 件）**:
+  - Core: 100%/150%/200%/250% の境界値（`minTotal - 1`, `minTotal`, `minTotal + 1`）・198px→72/72/54 検証・Avalonia 非リサイズ長文警告コンパクト切替＆非振動検証、および非同期再検証 ID 照合・再読込同一 ID 再選択・コンパクトサブタブ同期テストを追加。
+  - Windows (`FTPDX.Tests`): 実 Win32 HWND 上でコンパクト〜通常境界スイープ（通常時は全 3 領域 72/72/54 以上＋5 ボタン非重複）および実 `ListView` 選択変更・非同期結果非上書き・選択解除クリア検証を追加。
+- **Core・転送エンジン非変更確認**: `FtpTransferEngine.cs`・`RemoteStorageClients.cs`・`TransferPerformanceEngine.cs` は v2.6.42 とバイト単位で完全一致（`FtpTransferEngine.cs` は v2.6.34 以降非変更）。Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.42] - 2026-12-27
 
 ### S3 回帰テストのメソッド名修正（`DeleteFileAsync`）＆Windows 実物理 200% DPI 検証精緻化（Core 960 件＋Windows 42 件全合格対応）

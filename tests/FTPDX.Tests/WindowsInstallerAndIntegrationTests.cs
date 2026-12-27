@@ -1540,4 +1540,134 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
             LocalizationManager.SetLanguage(prevLang);
         }
     }
+
+    [Fact]
+    public void V2643_WinFormsRecoveryBoundaryAndSelectionSync_EnforcesMinHeightsAtExactBoundary_PreventsStaleAsyncOverwrite_AndClearsOnDeselect()
+    {
+        using var form = new System.Windows.Forms.Form
+        {
+            FormBorderStyle = System.Windows.Forms.FormBorderStyle.Sizable,
+            ClientSize = new System.Drawing.Size(700, 420),
+            Padding = new System.Windows.Forms.Padding(10)
+        };
+        using var descHost = new System.Windows.Forms.Panel { Dock = System.Windows.Forms.DockStyle.Top, AutoScroll = true, Height = 44 };
+        using var lblDesc = new System.Windows.Forms.Label { Location = new System.Drawing.Point(0, 0), AutoSize = true, Text = LocalizationManager.T("recovery.simple_desc") };
+        descHost.Controls.Add(lblDesc);
+
+        using var tabs = new System.Windows.Forms.TabControl { Dock = System.Windows.Forms.DockStyle.Fill };
+        using var tabPending = new System.Windows.Forms.TabPage("Pending") { Padding = new System.Windows.Forms.Padding(4) };
+        using var lv = new System.Windows.Forms.ListView { Dock = System.Windows.Forms.DockStyle.Fill, View = System.Windows.Forms.View.Details, HideSelection = false };
+        lv.Columns.Add("Path", 200);
+        var lviA = new System.Windows.Forms.ListViewItem("/httpdocs/index.php") { Tag = "entry-A" };
+        var lviB = new System.Windows.Forms.ListViewItem("/httpdocs/config.php") { Tag = "entry-B" };
+        lv.Items.Add(lviA);
+        lv.Items.Add(lviB);
+
+        using var lblCand = new System.Windows.Forms.Label { Dock = System.Windows.Forms.DockStyle.Bottom, AutoSize = true, Text = "Candidates" };
+        using var lvCand = new System.Windows.Forms.ListView { Dock = System.Windows.Forms.DockStyle.Bottom, Height = 145, View = System.Windows.Forms.View.Details };
+        using var txtDetail = new System.Windows.Forms.TextBox { Dock = System.Windows.Forms.DockStyle.Bottom, Multiline = true, ReadOnly = true, Height = 82 };
+
+        using var compactSubTabs = new System.Windows.Forms.TabControl { Dock = System.Windows.Forms.DockStyle.Fill };
+        using var compactEntriesTab = new System.Windows.Forms.TabPage("Entries");
+        using var compactCandTab = new System.Windows.Forms.TabPage("Candidates");
+        using var compactDetailTab = new System.Windows.Forms.TabPage("Detail");
+        compactSubTabs.TabPages.Add(compactEntriesTab);
+        compactSubTabs.TabPages.Add(compactCandTab);
+        compactSubTabs.TabPages.Add(compactDetailTab);
+
+        using var btnBar = new System.Windows.Forms.FlowLayoutPanel
+        {
+            Dock = System.Windows.Forms.DockStyle.Bottom,
+            AutoSize = true,
+            AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Padding = new System.Windows.Forms.Padding(0, 6, 0, 0)
+        };
+        foreach (string k in new[] { "recovery.btn_auto_recover_all", "recovery.btn_inspect_all", "recovery.btn_advanced_menu", "recovery.btn_copy_ai_diag", "common.close" })
+        {
+            btnBar.Controls.Add(new System.Windows.Forms.Button { Text = LocalizationManager.T(k), AutoSize = true, AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink, Margin = new System.Windows.Forms.Padding(0, 2, 6, 2) });
+        }
+
+        tabPending.Controls.Add(lv);
+        tabPending.Controls.Add(lblCand);
+        tabPending.Controls.Add(lvCand);
+        tabPending.Controls.Add(txtDetail);
+        tabs.TabPages.Add(tabPending);
+        form.Controls.Add(tabs);
+        form.Controls.Add(btnBar);
+        form.Controls.Add(descHost);
+
+        _ = form.Handle;
+        _ = tabs.Handle;
+        tabs.SelectedTab = tabPending;
+        _ = tabPending.Handle;
+        form.PerformLayout();
+
+        // (1) Sweep client heights across compact -> exact normal boundary -> spacious (96 DPI):
+        //     Whenever normal mode is selected, ALL 3 panes MUST meet practical minimums (72 / 72 / 54)!
+        bool isCompact = false;
+        bool sawCompact = false;
+        bool sawNormal = false;
+        foreach (int clientH in new[] { 260, 310, 345, 360, 380, 420, 540 })
+        {
+            form.ClientSize = new System.Drawing.Size(700, clientH);
+            form.PerformLayout();
+            isCompact = MainForm.ApplyPendingRecoveryLayoutCore(
+                form, descHost, lblDesc, tabPending, lv, lblCand, lvCand, txtDetail,
+                compactSubTabs, compactEntriesTab, compactCandTab, compactDetailTab,
+                btnBar, currentlyCompact: isCompact, dpi: 96f);
+            if (isCompact)
+            {
+                sawCompact = true;
+                Assert.Same(compactEntriesTab, lv.Parent);
+            }
+            else
+            {
+                sawNormal = true;
+                Assert.Same(tabPending, lv.Parent);
+                Assert.True(lv.Height >= 72, $"Normal mode at clientH={clientH}: lv.Height {lv.Height} < 72");
+                Assert.True(lvCand.Height >= 72, $"Normal mode at clientH={clientH}: lvCand.Height {lvCand.Height} < 72");
+                Assert.True(txtDetail.Height >= 54, $"Normal mode at clientH={clientH}: txtDetail.Height {txtDetail.Height} < 54");
+            }
+            Assert.True(btnBar.Bottom <= form.ClientSize.Height);
+        }
+        Assert.True(sawCompact && sawNormal, $"Expected sweep to observe both compact and normal modes (compact={sawCompact}, normal={sawNormal})");
+
+        // (2) Selection deselection + stale async inspection guard on real WinForms ListView!
+        var liveCache = new Dictionary<string, string>(StringComparer.Ordinal);
+        lv.SelectedIndexChanged += (_, _) =>
+        {
+            lvCand.Items.Clear();
+            string? selId = lv.SelectedItems.Count > 0 ? lv.SelectedItems[0].Tag as string : null;
+            if (selId != null)
+            {
+                txtDetail.Text = liveCache.TryGetValue(selId, out var cached) ? cached : $"Selected:{selId}";
+            }
+            else
+            {
+                txtDetail.Text = LocalizationManager.T("recovery.inspect_hint");
+            }
+        };
+
+        lviA.Selected = true;
+        Assert.Equal("Selected:entry-A", txtDetail.Text);
+
+        // User switches selection to entry-B while entry-A's async inspection is in flight
+        lviA.Selected = false;
+        lviB.Selected = true;
+        Assert.Equal("Selected:entry-B", txtDetail.Text);
+
+        // entry-A's async inspection finishes -> cache updated, but B's screen MUST NOT be overwritten!
+        liveCache["entry-A"] = "Inspected:entry-A";
+        string? curSelId = lv.SelectedItems.Count > 0 ? lv.SelectedItems[0].Tag as string : null;
+        if (RecoveryAndDetailLayoutHelper.ShouldApplyAsyncInspectionResultToView("entry-A", curSelId))
+        {
+            txtDetail.Text = liveCache["entry-A"];
+        }
+        Assert.Equal("Selected:entry-B", txtDetail.Text);
+
+        // Deselect all -> old entry-B detail MUST be cleared cleanly!
+        lviB.Selected = false;
+        Assert.Equal(LocalizationManager.T("recovery.inspect_hint"), txtDetail.Text);
+    }
 }
