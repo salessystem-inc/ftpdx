@@ -1,3 +1,11 @@
+## [2.7.7] - 2026-12-28
+
+### v2.7.5 新規結合テスト 2 件のテスト初期化修正（Core 974 件全合格対応・本番エンジン非変更）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V275_P1_02_DeferredReverifyExpired_PreservesProvenSourceIdentityAndProofState`: 本番と同じ手順で `state.BeginExecutionAndSnapshot(...)` を呼んで初期観察同一性を記録してから `RecordAttemptStreamOutcome(...)` を検証するよう修正。
+  - `V275_P2_01_CurrentSessionSwappedAndOldStagedResumeWithoutSecondStor_WhileLegacySessionStillReuploads`: `MLSD` / `LIST` 未実装だった簡易テスト用サーバーを廃止し、全 FTP コマンド対応の既存 `StartLoopbackFtpServer`＋`faultInjectHook` による `STOR` 計数へ統一（20 秒タイムアウト起因の誤失敗を解消）。
+- 本番コード（`src/`・`MainForm.cs`）・Schema 13・保全マニフェスト Schema 3 は v2.7.6 から非変更。
+
 ## [2.7.6] - 2026-12-28
 
 ### `FtpTransferEngine.cs` ビルドエラー 2 件修正（CS0841 / CS0029 解消・全 3 OS ビルド対応）

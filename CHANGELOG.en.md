@@ -1,3 +1,11 @@
+## [2.7.7] - 2026-12-28
+
+### Fix Setup in 2 New v2.7.5 Integration Tests (974 Core Tests Full Pass, Production Code Unchanged)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V275_P1_02_DeferredReverifyExpired_PreservesProvenSourceIdentityAndProofState`: Called `state.BeginExecutionAndSnapshot(...)` before `RecordAttemptStreamOutcome(...)` to match production execution order.
+  - `V275_P2_01_CurrentSessionSwappedAndOldStagedResumeWithoutSecondStor_WhileLegacySessionStillReuploads`: Replaced the inline mini FTP server (which lacked `MLSD`/`LIST` handlers, causing a 20s timeout) with the shared `StartLoopbackFtpServer` + `faultInjectHook` `STOR` counter.
+- Production sources (`src/`, `MainForm.cs`), Journal Schema 13, and Manifest Schema 3 remain unchanged from v2.7.6.
+
 ## [2.7.6] - 2026-12-28
 
 ### Fix 2 Build Errors in `FtpTransferEngine.cs` (Resolve CS0841 & CS0029 Across All 3 OSes)
