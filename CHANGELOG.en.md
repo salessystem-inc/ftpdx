@@ -1,3 +1,12 @@
+## [2.6.42] - 2026-12-27
+
+### Fix S3 Test Method Name (`DeleteFileAsync`) & Refine Physical 200% DPI Test Coordinates (960 Core + 42 Windows Tests)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Fixed 2 calls in `V2641_P2_01_S3ServerErrorXmlAndCopyObjectErrorXml_NeverMisclassifyFreeformServerMessageAsSecurityRejection` from `DeleteItemAsync` to `S3RemoteStorageClient.DeleteFileAsync(...)` (resolving CS1061).
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**:
+  - Split compact viewport verification in `V2641_WinFormsProductionRecoveryLayoutCore_...` into both 600×340@100% (96 DPI) and physical 1220×580@200% (192 DPI) matching real WinForms coordinates.
+- `FtpTransferEngine.cs` remains byte-identical to v2.6.34; all v2.6.41 fixes, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.41] - 2026-12-27
 
 ### Structured S3 Server Message Separation, Compact Tabbed Recovery Mode & Unified Selection Detail Sync (P2×3)

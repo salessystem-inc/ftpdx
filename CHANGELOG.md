@@ -1,3 +1,12 @@
+## [2.6.42] - 2026-12-27
+
+### S3 回帰テストのメソッド名修正（`DeleteFileAsync`）＆Windows 実物理 200% DPI 検証精緻化（Core 960 件＋Windows 42 件全合格対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V2641_P2_01_S3ServerErrorXmlAndCopyObjectErrorXml_NeverMisclassifyFreeformServerMessageAsSecurityRejection` における `S3RemoteStorageClient` の削除呼び出し 2 箇所を実メソッド名 `DeleteFileAsync(...)` へ修正（CS1061 解消）。
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**:
+  - `V2641_WinFormsProductionRecoveryLayoutCore_...` でコンパクト 600×340@100%（96 DPI）と実物理 1280×720@200%（1220×580 px / 192 DPI）を分離して両方検証するよう精緻化。
+- `FtpTransferEngine.cs` は変更なし（v2.6.34 とバイト単位で完全一致維持）。v2.6.41 の S3 サーバー応答文分離・コンパクトタブ切替・詳細同期・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.41] - 2026-12-27
 
 ### S3 サーバー応答文の構造分離＆極小画面コンパクト切替・一覧選択詳細の完全同期（P2×3 解消）

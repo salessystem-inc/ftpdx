@@ -1482,22 +1482,21 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
                 Assert.True(lv.Height >= 100 && lvCand.Height >= 100 && txtDetail.Height >= 60);
                 Assert.True(btnBar.Bottom <= form.ClientSize.Height);
 
-                // (2) Compact 1280x720 @ 200% equivalent (600x340, 192 DPI) -> switches to compact tabbed mode!
+                // (2a) Compact 600x340 @ 100% (96 DPI) -> switches to compact tabbed mode & keeps all 5 buttons inside bounds!
                 form.ClientSize = new System.Drawing.Size(600, 340);
                 form.PerformLayout();
                 isCompact = MainForm.ApplyPendingRecoveryLayoutCore(
                     form, descHost, lblDesc, tabPending, lv, lblCand, lvCand, txtDetail,
                     compactSubTabs, compactEntriesTab, compactCandTab, compactDetailTab,
-                    btnBar, currentlyCompact: isCompact, dpi: 192f);
-                Assert.True(isCompact, $"[{lang}] Expected compact tabbed mode at 600x340@200% DPI");
+                    btnBar, currentlyCompact: isCompact, dpi: 96f);
+                Assert.True(isCompact, $"[{lang}] Expected compact tabbed mode at 600x340@100% DPI");
                 Assert.Same(compactEntriesTab, lv.Parent);
                 Assert.Same(compactCandTab, lvCand.Parent);
                 Assert.Same(compactDetailTab, txtDetail.Parent);
                 Assert.True(lv.Items.Count == 2 && lv.Items[1].Selected, $"[{lang}] Selection must be preserved across normal->compact switch");
-                Assert.True(descHost.Height <= 96, $"[{lang}] Description host must remain bounded, got {descHost.Height}");
-                Assert.True(btnBar.Bottom <= form.ClientSize.Height, $"[{lang}] All 5 buttons footer must stay inside form height");
+                Assert.True(descHost.Height <= 52, $"[{lang}] Description host must remain bounded at 96 DPI, got {descHost.Height}");
+                Assert.True(btnBar.Bottom <= form.ClientSize.Height, $"[{lang}] All 5 buttons footer must stay inside form height at 600x340");
 
-                // Every one of the 5 action buttons must fit inside btnBar bounds and not overlap!
                 btnBar.PerformLayout();
                 for (int i = 0; i < actionBtns.Count; i++)
                 {
@@ -1510,6 +1509,17 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
                             $"[{lang}] Action buttons '{bi.Text}' and '{actionBtns[j].Text}' overlap");
                     }
                 }
+
+                // (2b) Real physical 1280x720 @ 200% DPI (1220x580 physical px, 192 DPI) -> stays compact & keeps all 5 buttons inside bounds!
+                form.ClientSize = new System.Drawing.Size(1220, 580);
+                form.PerformLayout();
+                isCompact = MainForm.ApplyPendingRecoveryLayoutCore(
+                    form, descHost, lblDesc, tabPending, lv, lblCand, lvCand, txtDetail,
+                    compactSubTabs, compactEntriesTab, compactCandTab, compactDetailTab,
+                    btnBar, currentlyCompact: isCompact, dpi: 192f);
+                Assert.True(isCompact, $"[{lang}] Expected compact tabbed mode at physical 1220x580@200% DPI");
+                Assert.True(descHost.Height <= 96, $"[{lang}] Description host must remain bounded at 200% DPI, got {descHost.Height}");
+                Assert.True(btnBar.Bottom <= form.ClientSize.Height, $"[{lang}] All 5 buttons footer must stay inside form height at 1220x580@200% DPI");
 
                 // (3) Resize back to spacious 900x620 @ 100% -> restores normal 3-pane mode AND preserves selection!
                 form.ClientSize = new System.Drawing.Size(900, 620);
