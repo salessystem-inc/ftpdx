@@ -95,6 +95,13 @@ internal sealed class WorkerClientSlot<TClient> where TClient : class
     }
 
     /// <summary>
+    /// v2.7.5 (P2-02): 隔離マネージャー (QuarantineClientUntilCompleted) へ破棄責任を一元移管する際に
+    /// 二重破棄を避けてスロットから切り離す。
+    /// </summary>
+    public TClient? DetachWithoutDispose()
+        => Interlocked.Exchange(ref _current, null);
+
+    /// <summary>
     /// P2-01 (v2.0.1): 正常完了したワーカー終了時のみアイドルプールへ健全接続を返却し、
     /// 返却できなかった場合は確実に完全破棄する。異常再接続や縮小破棄 (DisposeCurrentAsync / ReplaceAsync) とは完全分離される。
     /// </summary>
@@ -436,7 +443,8 @@ internal sealed record RetryExecutionResult(
     SafeUploadOutcome? NonRetryableOutcome = null,
     bool IsTransientDeferredRecoverable = false,
     DateTime? DeferReverifyUntilUtc = null,
-    bool RequiresClientReset = false);
+    bool RequiresClientReset = false,
+    Task? AbandonedPendingOperation = null);
 
 /// <summary>
 /// v1.5.0 / v1.5.2 / P2-05 (v1.5.3): プロトコル別の並列数上限・高並列警告閾値・接続制限＆セキュリティ拒否分類を一元管理するポリシー。
@@ -1446,7 +1454,8 @@ public sealed class AutoTurboConcurrencyController
         int maxDeferredReverifyAttemptsPerJob = 4,
         TimeSpan? maxTotalDeferredWait = null,
         TimeSpan? maxPerJobDeferredWait = null,
-        Func<DateTime>? utcNowProvider = null) where TClient : class
+        Func<DateTime>? utcNowProvider = null,
+        Action<int>? onDeferredQueueCountChanged = null) where TClient : class
     {
         var requeue = new ConcurrentQueue<TJob>();
         // BUILD-02 (v2.3.8): remainingJobs をローカル関数より前に必ず宣言する
@@ -1519,11 +1528,14 @@ public sealed class AutoTurboConcurrencyController
         {
             List<(TJob Job, int Attempts)>? expiredOut = null;
             int promoted;
+            int liveCountAfter;
             lock (deferredLock)
             {
                 if (deferredItems.Count == 0) return 0;
                 promoted = PromoteDueDeferredLocked(nowUtcFn(), out expiredOut);
+                liveCountAfter = deferredItems.Count;
             }
+            onDeferredQueueCountChanged?.Invoke(liveCountAfter);
             NotifyExpiredDeferredItems(expiredOut);
             return promoted;
         }
@@ -1567,10 +1579,16 @@ public sealed class AutoTurboConcurrencyController
             }
             if (expired)
             {
+                int liveAfterExp;
+                lock (deferredLock) { liveAfterExp = deferredItems.Count; }
+                onDeferredQueueCountChanged?.Invoke(liveAfterExp);
                 Interlocked.Increment(ref deferredExpiredTotal);
                 onDeferredReverifyExpired?.Invoke(j, nextAttempt - 1);
                 return false;
             }
+            int liveAfterAdd;
+            lock (deferredLock) { liveAfterAdd = deferredItems.Count; }
+            onDeferredQueueCountChanged?.Invoke(liveAfterAdd);
             Interlocked.Increment(ref remainingJobs);
             return true;
         }

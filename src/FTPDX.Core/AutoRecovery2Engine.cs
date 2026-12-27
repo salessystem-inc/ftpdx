@@ -55,16 +55,29 @@ public enum ReuploadPreRecoveryOutcome
 {
     Cleared = 0,
     TransientDeferred = 1,
-    StillBlocked = 2
+    StillBlocked = 2,
+    /// <summary>v2.7.5 (P2-01): 今回セッションで公開済みの新版が整合確認され、再アップロード (STOR) 不要で完全成功確定。</summary>
+    PublishedAndVerified = 3,
+    /// <summary>v2.7.5 (P2-01): 今回セッションで送信済みの完全な TEMP を再利用して公開切替から再開可能。</summary>
+    TempReadyForCommit = 4,
+    /// <summary>v2.7.5 (P2-01): 旧版へのロールバックが完了し、再アップロードが必要。</summary>
+    RolledBackNeedsUpload = 5,
+    /// <summary>v2.7.5 (P2-01): 本ファイル公開済みで補助ファイル清掃のみ残存。</summary>
+    CleanupOnly = 6,
+    /// <summary>v2.7.5 (P2-01): 実競合・不整合のため手動確認が必要。</summary>
+    ManualReviewRequired = 7
 }
 
 /// <summary>
-/// v2.3.7 (P2-07): 再アップロード前オンデマンド復旧の結果＋次回再検証予定時刻。
+/// v2.3.7 / v2.7.5 (P2-01): 再アップロード前オンデマンド復旧の結果＋再開工程メタデータ。
 /// </summary>
 public sealed record ReuploadPreRecoveryResult(
     ReuploadPreRecoveryOutcome Outcome,
     DateTime? NextReverifyAfterUtc = null,
-    string? Detail = null);
+    string? Detail = null,
+    long VerifiedPublishedBytes = -1L,
+    string? ReadyTempRemotePath = null,
+    string? ResumedJournalEntryId = null);
 
 /// <summary>
 /// v2.3.0: 528ファイル中断・再アップロード事象で判明した Unknown 状態の原因を 16 分類で構造化する。
@@ -888,6 +901,8 @@ public sealed class AutoRecovery2MetricsCollector
     private int _circuitBreakerTrips;
     private long _priorityRecoveryYields;
     private int _deferredReverifyQueuedCount;
+    private int _confirmedSwappedResolvedCount;
+    private long _lastConfirmedSwappedBytes = -1L;
 
     public AutoRecoveryMode Mode { get; set; } = AutoRecoveryMode.Standard;
 
@@ -914,6 +929,13 @@ public sealed class AutoRecovery2MetricsCollector
     public void RecordCircuitBreakerTrip() => Interlocked.Increment(ref _circuitBreakerTrips);
     public void AddPriorityRecoveryYields(long delta) => Interlocked.Add(ref _priorityRecoveryYields, delta);
     public void RecordDeferredReverifyQueued() => Interlocked.Increment(ref _deferredReverifyQueuedCount);
+    public void RecordConfirmedSwappedResolved(long verifiedBytes)
+    {
+        Interlocked.Increment(ref _confirmedSwappedResolvedCount);
+        if (verifiedBytes >= 0) Interlocked.Exchange(ref _lastConfirmedSwappedBytes, verifiedBytes);
+    }
+    public int ConfirmedSwappedResolvedCount => Volatile.Read(ref _confirmedSwappedResolvedCount);
+    public long LastConfirmedSwappedBytes => Interlocked.Read(ref _lastConfirmedSwappedBytes);
 
     public void RecordUnknownCause(UnknownCauseKind cause)
     {

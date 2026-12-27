@@ -1,3 +1,28 @@
+## [2.7.5] - 2026-12-28
+
+### 高速転送・転送中自動復旧経路の完成（v2.7.4 徹底レビュー P1×2・P2×4 完全解消）
+- **P1-01 曖昧な FTP 550 応答の不存在誤判定を解消 (`FtpTransferEngine.cs`)**:
+  - `IsExplicitPositiveFtpNotFoundMessage()` から曖昧な応答文（`Can't check for file existence`・`cannot stat` 等）を撤去し、構造化分類 `Ftp550ReplyKind`（`ConfirmedNotFound` / `PermissionDenied` / `CommandUnsupported` / `AmbiguousOrStatUnavailable`）を導入。
+  - 曖昧な 550 受信時は共有親ディレクトリ一覧（`tryGetSharedParentListingAsync`）を優先活用して不要な `CWD`/`SIZE`/`MLSD` 往復を抑えつつ既存ファイルを厳格保護。
+- **P1-02 遅延再検証期限超過時の送信元証明情報保持 (`FtpTransferEngine.cs`)**:
+  - `onDeferredReverifyExpired` でも `UploadJobSourceIdentityState.BuildFailedItemSourceProof()` を適用し、`FailedTransferItem` へ `SourceIdentity`（確定済み SHA-256）および `SourceProofState` を一貫して引き継ぐよう修正。
+- **P2-01 復旧済み／TEMP 完了済みファイルの不要な再アップロード（2 回目 STOR）廃止 (`AutoRecovery2Engine.cs` / `FtpTransferEngine.cs`)**:
+  - `ReuploadPreRecoveryOutcome` を `PublishedAndVerified`・`TempReadyForCommit`・`RolledBackNeedsUpload`・`CleanupOnly`・`TransientDeferred`・`ManualReviewRequired` へ分離。
+  - 今回転送セッション自身のジャーナル（`OwnerSessionId == activeSessionId`）について、既に公開済みで整合確認が完了した場合は `PublishedAndVerified` として再 `STOR` なしで完了確定、また `OldStagedConfirmed` で完全な `TEMP` が残存している場合は `TEMP → MAIN` 最終切替工程から再開して再 `STOR` を回避（過去セッションの残存ジャーナルとは明確に区別）。
+- **P2-02 工程全体タイムアウト拡充＆非協調キャンセル対応・単一所有クライアント隔離 (`AutoRecovery3Engine.cs` / `TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - `BoundedStageTimeoutExecutor`・`InFlightPathOperationGuard`・`WorkerClientSlot.DetachWithoutDispose()` を実装。
+  - 存在確認（`EnsureMainStillAbsentBeforeFinalSwapAsync`）・公開後確認（直接／2 段階双方）・一時ファイル清掃（`DeleteOldAndVerifyGoneAsync`）へ工程別時間予算を適用し、`CancellationToken` に応答しない通信タスクでも上限時間で確実にワーカーを解放。
+  - 隔離時には実際の未完了 `Task` を `QuarantineClientUntilCompleted()` へ単一所有移管して二重破棄を排除し、同一パスの重複変更のみを遮断しつつ他の非競合ファイルの転送を継続。
+- **P2-03 性能診断・ハートビートの正確性改善 (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - 転送終了時の擬似ループ計上を廃止し、全接続（通常・再利用・再接続・復旧追加接続）の確立／終了イベントで実同時総接続数（`PeakConcurrentConnections`）を実測。
+  - `WireCommandObservation` 受信時に各ワーカーの現在工程を紐づけて工程別実ワイヤーコマンド数（`StageWireCommandCounts`）を集計。
+  - 5 秒ハートビートへ累積数ではなく現在待機中の確認待ち・遅延再検証キュー実件数を表示し、`WatchdogHeartbeatCount`・`WatchdogLongestLogSilenceSeconds` を最終性能レポート／JSON へ出力。`MainForm` に UI ログ最大排出遅延（`MaxObservedUiLogFlushLag`）診断を追加。
+- **P2-04 StandardSafe の安全な直接置換リネーム能力の事前検証キャッシュ (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - `DirectOverwriteCapabilityCache` と `ProbeDirectOverwriteRenameCapabilityOnceAsync()` を実装し、利用者ファイルに触れず管理用一時ファイルペアでサイト／セッション単位 Single-Flight 1 回のみ能力検証（`ConfirmedSupported` のみ直接改名を使用、一時通信障害では `ConfirmedUnsupported` へ誤学習しない）。
+- **回帰テスト拡充（Core 969 → 974 件、Windows 固有 46 件維持）**:
+  - `V270_P1_04` の曖昧 550 期待値を是正するとともに、曖昧 550 の共有親一覧保護、遅延再検証期限超過の証明保持、実ループバック FTP での `PublishedAndVerified`／`OldStagedConfirmed` 再 `STOR` ゼロ再開＆過去セッション分離、非協調ハング隔離・パス別遮断・二重破棄ゼロ、Single-Flight 能力キャッシュ＆実同時接続・工程別実コマンド・Watchdog 出力の 5 統合テストを追加。
+- ジャーナル Schema 13・保全マニフェスト Schema 3・GUI レイアウトおよび手動復元修正は維持。
+
 ## [2.7.4] - 2026-12-28
 
 ### `PostPublishVerify` 例外捕捉時の `InnerException` 保持修正（Core 969 件全合格対応）

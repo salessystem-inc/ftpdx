@@ -1,3 +1,27 @@
+## [2.7.5] - 2026-12-28
+
+### Complete High-Speed Transfer & In-Batch Auto-Recovery Pathways (v2.7.4 Review P1×2, P2×4 Resolved)
+- **P1-01 Eliminate False NotFound Classification on Ambiguous FTP 550 Replies (`FtpTransferEngine.cs`)**:
+  - Removed ambiguous phrases (`Can't check for file existence`, `cannot stat`) from `IsExplicitPositiveFtpNotFoundMessage()` and introduced structured `Ftp550ReplyKind` classification (`ConfirmedNotFound`, `PermissionDenied`, `CommandUnsupported`, `AmbiguousOrStatUnavailable`).
+  - Added `tryGetSharedParentListingAsync` fast strict resolution on ambiguous 550 replies so existing files are never misclassified as missing without incurring per-file `CWD`/`SIZE`/`MLSD` storms.
+- **P1-02 Preserve Source Identity Proof on Deferred Reverify Expiration (`FtpTransferEngine.cs`)**:
+  - Updated `onDeferredReverifyExpired` to call `UploadJobSourceIdentityState.BuildFailedItemSourceProof()` and preserve `SourceIdentity` (proven SHA-256) and `SourceProofState` on `FailedTransferItem`.
+- **P2-01 Eliminate Redundant Re-Uploads (2nd STOR) After In-Batch Recovery (`AutoRecovery2Engine.cs` / `FtpTransferEngine.cs`)**:
+  - Separated `ReuploadPreRecoveryOutcome` into `PublishedAndVerified`, `TempReadyForCommit`, `RolledBackNeedsUpload`, `CleanupOnly`, `TransientDeferred`, and `ManualReviewRequired`.
+  - Distinguished current-session journals (`OwnerSessionId == activeSessionId`) from legacy prior-session entries: already-published verified files complete via `PublishedAndVerified` with zero 2nd `STOR`, and complete verified `TEMP` files in `OldStagedConfirmed` resume directly from final swap without re-uploading `TEMP`.
+- **P2-02 Stage Timeouts, Non-Cooperative Hang Recovery & Single-Owner Client Quarantine (`AutoRecovery3Engine.cs` / `TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - Added `BoundedStageTimeoutExecutor`, `InFlightPathOperationGuard`, and `WorkerClientSlot.DetachWithoutDispose()`.
+  - Applied stage timeout budgets across ExistenceProbe, PostPublishVerify (direct & two-stage), and TempCleanup, safely freeing workers even when a socket call ignores `CancellationToken`, handing the actual pending `Task` to `QuarantineClientUntilCompleted()` without double-disposal, and blocking only the quarantined path while non-conflicting files proceed.
+- **P2-03 Accurate Performance Telemetry & Live Heartbeat Counters (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - Replaced post-hoc synthetic peak connection counting with real-time open/close lifecycle tracking across all workers, reuses, reconnects, and recovery connections (`PeakConcurrentConnections`).
+  - Attributed actual sent wire commands to the worker's live stage (`StageWireCommandCounts`).
+  - Switched 5-second heartbeats to live pending post-verify and deferred queue counts, exported `WatchdogHeartbeatCount` and `WatchdogLongestLogSilenceSeconds` to the final report/JSON, and added `MaxObservedUiLogFlushLag` tracking in `MainForm`.
+- **P2-04 Pre-Verified `StandardSafe` Direct Overwrite Rename Capability Cache (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - Added Single-Flight `DirectOverwriteCapabilityCache` and `ProbeDirectOverwriteRenameCapabilityOnceAsync()` using managed internal temp files (never user files), keeping transient errors as `Unknown` and only using direct rename when `ConfirmedSupported`.
+- **Added Integration & Regression Tests (969 -> 974 Core Tests, 46 Windows Tests Preserved)**:
+  - Corrected `V270_P1_04` ambiguous 550 assertions and added 5 comprehensive integration tests covering P1-01, P1-02, P2-01 (real loopback FTP zero-2nd-STOR), P2-02 (non-cooperative hang + single-owner quarantine + path isolation), and P2-03/P2-04.
+- Journal Schema 13, Manifest Schema 3, GUI layouts, and manual recovery fixes remain preserved.
+
 ## [2.7.4] - 2026-12-28
 
 ### Preserve `InnerException` on `PostPublishVerify` Failures (969 Core Tests Full Pass)

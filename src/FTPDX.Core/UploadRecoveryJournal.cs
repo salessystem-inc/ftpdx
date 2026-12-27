@@ -45,6 +45,11 @@ public sealed class NonRetryableTransferException : IOException
     /// 次ジョブへ再利用せずワーカー接続を隔離・破棄してクリーン再接続させるためのフラグ。
     /// </summary>
     public bool RequiresClientReset { get; }
+    /// <summary>
+    /// v2.7.5 (P2-02): 非協調的な通信タスクが上限時間で打ち切られた場合、
+    /// 実際の進行中タスクを QuarantineClientUntilCompleted へ引き渡すための参照。
+    /// </summary>
+    public Task? AbandonedPendingOperation { get; }
 
     public NonRetryableTransferException(
         SafeUploadOutcome outcome,
@@ -52,13 +57,15 @@ public sealed class NonRetryableTransferException : IOException
         Exception? inner = null,
         bool isTransientDeferredRecoverable = false,
         DateTime? deferReverifyUntilUtc = null,
-        bool requiresClientReset = false)
+        bool requiresClientReset = false,
+        Task? abandonedPendingOperation = null)
         : base(message, inner)
     {
         Outcome = outcome;
         IsTransientDeferredRecoverable = isTransientDeferredRecoverable;
         DeferReverifyUntilUtc = deferReverifyUntilUtc;
         RequiresClientReset = requiresClientReset;
+        AbandonedPendingOperation = abandonedPendingOperation;
     }
 }
 

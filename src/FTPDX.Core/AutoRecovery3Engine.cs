@@ -7,7 +7,7 @@ using System.Threading;
 namespace FTPDX;
 
 /// <summary>
-/// v2.7.4 (§10): ブックマーク単位で設定可能なアップロード転送方式。
+/// v2.7.5 (§10): ブックマーク単位で設定可能なアップロード転送方式。
 /// ・StandardSafe (既定): 安全な二段階切替＋Auto-Recovery 3.0 による高速自動復帰。
 /// ・StrictSafe: 厳格な変更管理・承認・詳細検証を優先。
 /// ・DirectOverwriteFast (任意・既定 OFF): TEMP/OLD 二段階退避を省略して直接上書き転送する速度優先モード。
@@ -21,7 +21,7 @@ public enum UploadTransferMode
 }
 
 /// <summary>
-/// v2.7.4 (§6): 接続時および再アップロード時の復旧候補優先度。
+/// v2.7.5 (§6): 接続時および再アップロード時の復旧候補優先度。
 /// </summary>
 public enum AutoRecoveryPriorityTier
 {
@@ -56,7 +56,7 @@ public sealed record AutoRecovery3BackgroundProgress(
 }
 
 /// <summary>
-/// v2.7.4 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
+/// v2.7.5 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
 /// </summary>
 public sealed record AutoRecovery3DiagnosticsSnapshot(
     string AppVersion,
@@ -79,7 +79,11 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
     int DirectOverwriteUnverifiedSizeFiles = 0,
     int PostPublishVerifyDeferredCount = 0,
     int PeakConcurrentConnections = 0,
-    IReadOnlyDictionary<string, int>? StageCommandCounts = null)
+    IReadOnlyDictionary<string, int>? StageCommandCounts = null,
+    IReadOnlyDictionary<string, int>? StageWireCommandCounts = null,
+    int WatchdogHeartbeatCount = 0,
+    double WatchdogLongestLogSilenceSeconds = 0.0,
+    double UiLogMaxFlushLagSeconds = 0.0)
 {
     public bool HasAnyActivity =>
         RecoveryExtraConnections > 0 ||
@@ -113,10 +117,16 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
         string bgNote = BackgroundRecoveredCount > 0 ? $" / BgRecovered={BackgroundRecoveredCount:N0}" : "";
         string pvDefNote = PostPublishVerifyDeferredCount > 0 ? $" / 公開後確認待ち={PostPublishVerifyDeferredCount:N0}" : "";
         string peakConnNote = PeakConcurrentConnections > 0 ? $", 最大同時総接続={PeakConcurrentConnections}" : "";
-        string stageCmdNote = StageCommandCounts is { Count: > 0 }
-            ? $" / 工程別コマンド=[{string.Join(",", StageCommandCounts.OrderByDescending(kv => kv.Value).Take(6).Select(kv => $"{kv.Key}:{kv.Value}"))}]"
+        string stageWireNote = StageWireCommandCounts is { Count: > 0 }
+            ? $" / 工程別実コマンド=[{string.Join(",", StageWireCommandCounts.OrderByDescending(kv => kv.Value).Take(6).Select(kv => $"{kv.Key}:{kv.Value}"))}]"
             : "";
-        return $"Auto-Recovery 3.0 ({AppVersion}/{Protocol})：再開={ResumedTransfersAfterRecovery:N0} / 実競合停止={ActualConflictStops:N0} / 一時停止={TransientStops:N0} / 過去保留停止={PriorHoldStops:N0} / 未処理候補={RemainingPendingCandidates:N0} / 復旧追加接続={RecoveryExtraConnections:N0} (最大転送並列={PeakActiveTransferWorkers}{peakConnNote}) / 確認コマンド={TotalVerificationProbeCommands:N0} ({TotalVerificationSeconds:0.00}s) / 復旧待機={TotalRecoveryWaitSeconds:0.00}s{directNote}{bgNote}{pvDefNote}{stageCmdNote} / FTP応答=[{codes}] / 例外=[{exTypes}] / 工程=[{stages}]";
+        string stageCallNote = StageCommandCounts is { Count: > 0 }
+            ? $" / 工程呼出=[{string.Join(",", StageCommandCounts.OrderByDescending(kv => kv.Value).Take(6).Select(kv => $"{kv.Key}:{kv.Value}"))}]"
+            : "";
+        string wdNote = (WatchdogHeartbeatCount > 0 || WatchdogLongestLogSilenceSeconds > 0.0)
+            ? $" / Watchdog(hb={WatchdogHeartbeatCount}, maxSilence={WatchdogLongestLogSilenceSeconds:0.0}s)"
+            : "";
+        return $"Auto-Recovery 3.0 ({AppVersion}/{Protocol})：再開={ResumedTransfersAfterRecovery:N0} / 実競合停止={ActualConflictStops:N0} / 一時停止={TransientStops:N0} / 過去保留停止={PriorHoldStops:N0} / 未処理候補={RemainingPendingCandidates:N0} / 復旧追加接続={RecoveryExtraConnections:N0} (最大転送並列={PeakActiveTransferWorkers}{peakConnNote}) / 確認コマンド={TotalVerificationProbeCommands:N0} ({TotalVerificationSeconds:0.00}s) / 復旧待機={TotalRecoveryWaitSeconds:0.00}s{directNote}{bgNote}{pvDefNote}{stageWireNote}{stageCallNote}{wdNote} / FTP応答=[{codes}] / 例外=[{exTypes}] / 工程=[{stages}]";
     }
 
     public object ToJsonObject() => new
@@ -141,16 +151,20 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
         backgroundRecoveredCount = BackgroundRecoveredCount,
         postPublishVerifyDeferredCount = PostPublishVerifyDeferredCount,
         peakConcurrentConnections = PeakConcurrentConnections,
-        stageCommandCounts = StageCommandCounts
+        stageCommandCounts = StageCommandCounts,
+        stageWireCommandCounts = StageWireCommandCounts,
+        watchdogHeartbeatCount = WatchdogHeartbeatCount,
+        watchdogLongestLogSilenceSeconds = Math.Round(WatchdogLongestLogSilenceSeconds, 3),
+        uiLogMaxFlushLagSeconds = Math.Round(UiLogMaxFlushLagSeconds, 3)
     };
 }
 
 /// <summary>
-/// v2.7.4 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
+/// v2.7.5 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
 /// </summary>
 public sealed class AutoRecovery3SessionDiagnostics
 {
-    public const string CurrentAppVersion = "2.7.4";
+    public const string CurrentAppVersion = "2.7.5";
 
     private readonly string _protocol;
     private readonly ConcurrentDictionary<string, int> _ftpReplyCodes = new(StringComparer.Ordinal);
@@ -173,6 +187,10 @@ public sealed class AutoRecovery3SessionDiagnostics
     private int _currentConcurrentConnections;
     private int _peakConcurrentConnections;
     private readonly ConcurrentDictionary<string, int> _stageCommandCounts = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, int> _stageWireCommandCounts = new(StringComparer.Ordinal);
+    private int _watchdogHeartbeatCount;
+    private long _watchdogLongestSilenceTicks;
+    private long _uiLogMaxFlushLagTicks;
 
     public AutoRecovery3SessionDiagnostics(string protocol = "Unknown")
     {
@@ -262,6 +280,36 @@ public sealed class AutoRecovery3SessionDiagnostics
         }
     }
 
+    public void RecordStageWireCommand(string stage, int count = 1)
+    {
+        if (string.IsNullOrWhiteSpace(stage) || count <= 0) return;
+        _stageWireCommandCounts.AddOrUpdate(stage, count, (_, v) => v + count);
+    }
+    public void RecordWatchdogSummary(int heartbeatCount, TimeSpan longestLogSilence)
+    {
+        Interlocked.Exchange(ref _watchdogHeartbeatCount, Math.Max(0, heartbeatCount));
+        if (longestLogSilence > TimeSpan.Zero)
+        {
+            long ticks = longestLogSilence.Ticks;
+            long prev;
+            while (ticks > (prev = Volatile.Read(ref _watchdogLongestSilenceTicks)))
+            {
+                if (Interlocked.CompareExchange(ref _watchdogLongestSilenceTicks, ticks, prev) == prev) break;
+            }
+        }
+    }
+    public void RecordUiLogMaxFlushLag(TimeSpan lag)
+    {
+        if (lag <= TimeSpan.Zero) return;
+        long ticks = lag.Ticks;
+        long prev;
+        while (ticks > (prev = Volatile.Read(ref _uiLogMaxFlushLagTicks)))
+        {
+            if (Interlocked.CompareExchange(ref _uiLogMaxFlushLagTicks, ticks, prev) == prev) break;
+        }
+    }
+    public int CurrentConcurrentConnections => Volatile.Read(ref _currentConcurrentConnections);
+
     public AutoRecovery3DiagnosticsSnapshot BuildSnapshot() => new(
         AppVersion: CurrentAppVersion,
         Protocol: _protocol,
@@ -283,11 +331,15 @@ public sealed class AutoRecovery3SessionDiagnostics
         DirectOverwriteUnverifiedSizeFiles: Volatile.Read(ref _directOverwriteUnverifiedSizeFiles),
         PostPublishVerifyDeferredCount: Volatile.Read(ref _postPublishVerifyDeferredCount),
         PeakConcurrentConnections: Volatile.Read(ref _peakConcurrentConnections),
-        StageCommandCounts: _stageCommandCounts.Count > 0 ? new Dictionary<string, int>(_stageCommandCounts, StringComparer.Ordinal) : null);
+        StageCommandCounts: _stageCommandCounts.Count > 0 ? new Dictionary<string, int>(_stageCommandCounts, StringComparer.Ordinal) : null,
+        StageWireCommandCounts: _stageWireCommandCounts.Count > 0 ? new Dictionary<string, int>(_stageWireCommandCounts, StringComparer.Ordinal) : null,
+        WatchdogHeartbeatCount: Volatile.Read(ref _watchdogHeartbeatCount),
+        WatchdogLongestLogSilenceSeconds: TimeSpan.FromTicks(Volatile.Read(ref _watchdogLongestSilenceTicks)).TotalSeconds,
+        UiLogMaxFlushLagSeconds: TimeSpan.FromTicks(Volatile.Read(ref _uiLogMaxFlushLagTicks)).TotalSeconds);
 }
 
 /// <summary>
-/// v2.7.4 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
+/// v2.7.5 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
 /// 任意の直接上書きモード安全ゲートを一元管理する静的ヘルパー。
 /// </summary>
 public static class AutoRecovery3Classifier
@@ -331,7 +383,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.7.4 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
+    /// v2.7.5 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
     /// MAIN=NotFound かつ管理 OLD (.ftpdxold) のみ残存し、サイズ一致・バックアップ不要・期待ハッシュ未記録のため
     /// 従来の厳格ハッシュ必須条件で永久停止していた復旧候補を安全に OLD->MAIN 復元できるか判定する。
     /// ・SizeOrContentMismatch / ThirdPartyConcurrentModification / UnspecifiedLegacy / Strict モード /
@@ -360,7 +412,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.7.4 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
+    /// v2.7.5 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
     /// 既定 OFF であり、StrictConfirm・ReadOnly・サーバー退避有効・必須バックアップ不備・未解決復旧ジャーナル存在時は強制ブロックする。
     /// </summary>
     public static AutoRecovery3DirectOverwriteDecision EvaluateDirectOverwriteFast(
@@ -395,7 +447,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.7.4 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
+    /// v2.7.5 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
     /// ・グローバルが Strict、またはブックマークが StrictSafe の場合は常に AutoRecoveryMode.Strict を適用する。
     /// ・StandardSafe / DirectOverwriteFast でグローバルが Standard の場合は AutoRecoveryMode.Standard を維持する。
     /// </summary>
@@ -410,7 +462,7 @@ public static class AutoRecovery3Classifier
 }
 
 /// <summary>
-/// v2.7.4 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
+/// v2.7.5 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
 /// </summary>
 public enum AutoRecovery3EntryDisposition
 {
@@ -426,7 +478,7 @@ public enum AutoRecovery3EntryDisposition
 }
 
 /// <summary>
-/// v2.7.4 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
+/// v2.7.5 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
 /// </summary>
 public sealed record AutoRecovery3BatchBreakdown(
     int TotalTargetCandidates,
@@ -449,7 +501,7 @@ public sealed record AutoRecovery3BatchBreakdown(
         ConnectFailedUnprocessedCount;
 
     /// <summary>
-    /// v2.7.4 (P2-03): 接続先スコープ内の全未解決エントリ母集団（内訳合計と常に完全一致する唯一の基準）。
+    /// v2.7.5 (P2-03): 接続先スコープ内の全未解決エントリ母集団（内訳合計と常に完全一致する唯一の基準）。
     /// 未評価 (UnprocessedCount) と評価済み一時保留 (TransientReverifyPendingCount) を厳格に分離する。
     /// </summary>
     public int TotalPendingEntries =>
@@ -464,7 +516,7 @@ public sealed record AutoRecovery3BatchBreakdown(
         PreservationProtectedCount;
 
     /// <summary>
-    /// v2.7.4 (P2-03): 未解決総件数 (自動再検証可能 + 手動確認待ち + 他プロセス処理中 + 保全保護中)。
+    /// v2.7.5 (P2-03): 未解決総件数 (自動再検証可能 + 手動確認待ち + 他プロセス処理中 + 保全保護中)。
     /// TotalPendingEntries - AutoResolvedCount と常に一致する。
     /// </summary>
     public int TotalUnresolvedCount =>
@@ -493,7 +545,7 @@ public sealed record AutoRecovery3BatchBreakdown(
 }
 
 /// <summary>
-/// v2.7.4 (P2-03): dispositions を唯一の状態管理元として維持しつつ、
+/// v2.7.5 (P2-03): dispositions を唯一の状態管理元として維持しつつ、
 /// 状態遷移ごとの O(1) 差分更新により 10,000〜100,000 件規模でも全体計算量 O(n) で
 /// 進捗スナップショットを生成する集計トラッカー。
 /// ・Unprocessed (未評価) と TransientReverifyPending (評価済み再検証待ち) を厳格に区別する。
@@ -626,7 +678,7 @@ public sealed class AutoRecovery3DispositionTracker
 }
 
 /// <summary>
-/// v2.7.4 (P1-01): ジョブ単位のアップロード送信元証明状態（試行回数ではなく実際のデータ送信実績に基づく）。
+/// v2.7.5 (P1-01): ジョブ単位のアップロード送信元証明状態（試行回数ではなく実際のデータ送信実績に基づく）。
 /// </summary>
 public enum UploadSourceProofState
 {
@@ -637,7 +689,7 @@ public enum UploadSourceProofState
 }
 
 /// <summary>
-/// v2.7.4 (P1-01): 複数回の内部リトライおよび Auto-Turbo ワーカー再配分 (RequeueJob) をまたいで
+/// v2.7.5 (P1-01): 複数回の内部リトライおよび Auto-Turbo ワーカー再配分 (RequeueJob) をまたいで
 /// 送信元の初期同一性情報と実データ送信証明状態を単調保持するジョブ単位ステートマシン。
 /// 一度確定した送信元証明情報 (FullHashProven / PartialTransmittedUnproven / SourceMutationDetected) は
 /// 後続試行の結果で無条件に上書きしない。
@@ -708,7 +760,7 @@ public sealed class UploadJobSourceIdentityState
     }
 
     /// <summary>
-    /// v2.7.4 (P1-01): 失敗・安全停止・キャンセル・ワーカー異常終了の各境界で
+    /// v2.7.5 (P1-01): 失敗・安全停止・キャンセル・ワーカー異常終了の各境界で
     /// FailedTransferItem へ安全に引き継ぐ送信元証明スナップショットを生成する。
     /// ・確定済み SHA-256 は安全停止・内容変更検知・キャンセル後も消去せず保持する。
     /// ・部分転送済みかつ完全ハッシュ未取得の場合は Identity=null, ProofState=PartialTransmittedUnproven を返し、
@@ -752,7 +804,7 @@ public sealed class UploadJobSourceIdentityState
 }
 
 /// <summary>
-/// v2.7.4 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
+/// v2.7.5 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
 /// 失敗ファイル再送・ダウンロード）間のパス単位排他制御およびセッション分離を管理するコーディネータ。
 /// ・競合しない別パスの通常転送はバックグラウンド復旧の完了を待たずに即座に進行可能。
 /// ・バックグラウンド復旧が現在 claim 中の同一パスに対してのみ、2秒で打ち切らず解放完了まで安全待機する。
@@ -949,7 +1001,7 @@ public sealed class AutoRecovery3BackgroundCoordinator
 
 
 /// <summary>
-/// v2.7.4 (P1-01): ファイル単位・ワーカー単位の無進捗監視および工程別タイムアウト管理用ステージ種別。
+/// v2.7.5 (P1-01): ファイル単位・ワーカー単位の無進捗監視および工程別タイムアウト管理用ステージ種別。
 /// </summary>
 public enum TransferStageKind
 {
@@ -1001,7 +1053,7 @@ public sealed record TransferHeartbeatSnapshot(
 }
 
 /// <summary>
-/// v2.7.4 (P1-01): 転送中の長時間沈黙（6分無出力等）を根絶するための工程監視・5秒ハートビート・
+/// v2.7.5 (P1-01): 転送中の長時間沈黙（6分無出力等）を根絶するための工程監視・5秒ハートビート・
 /// 工程全体タイムアウト予算算出エンジン。正常転送ホットパスではロックフリー辞書更新のみで極低オーバーヘッドを維持する。
 /// </summary>
 public sealed class TransferStageWatchdog
@@ -1107,6 +1159,9 @@ public sealed class TransferStageWatchdog
 
     public void RemoveWorker(int workerId) => _workers.TryRemove(workerId, out _);
 
+    public TransferStageKind GetWorkerStage(int workerId)
+        => _workers.TryGetValue(workerId, out var st) ? st.Stage : TransferStageKind.Idle;
+
     public void RecordLogEmitted()
     {
         long now = _utcNow().Ticks;
@@ -1180,5 +1235,214 @@ public sealed class TransferStageWatchdog
                 new DateTime(Volatile.Read(ref st.LastDataProgressTicks), DateTimeKind.Utc)));
         }
         return list;
+    }
+}
+
+
+/// <summary>
+/// v2.7.5 (P2-04): StandardSafe におけるサーバーの安全な直接置換リネーム能力 (RNFR temp -> RNTO main) の状態。
+/// 一時通信障害では能力状態を ConfirmedUnsupported へ誤遷移させない。
+/// </summary>
+public enum DirectOverwriteRenameCapabilityState
+{
+    Unknown = 0,
+    ConfirmedSupported = 1,
+    ConfirmedUnsupported = 2
+}
+
+/// <summary>
+/// v2.7.5 (P2-04): サーバー／接続セッション単位で直接置換能力を Single-Flight で 1 回だけ判定し共有するキャッシュ。
+/// 利用者ファイルではなく管理用一時ファイルペアでのみ能力確認を行い、一時通信障害では未確認 (Unknown) を維持する。
+/// </summary>
+public sealed class DirectOverwriteCapabilityCache
+{
+    private readonly ConcurrentDictionary<string, DirectOverwriteRenameCapabilityState> _states = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _probeLocks = new(StringComparer.Ordinal);
+
+    public DirectOverwriteRenameCapabilityState GetState(string siteKey)
+        => !string.IsNullOrWhiteSpace(siteKey) && _states.TryGetValue(siteKey, out var st)
+            ? st
+            : DirectOverwriteRenameCapabilityState.Unknown;
+
+    public void SetState(string siteKey, DirectOverwriteRenameCapabilityState state)
+    {
+        if (string.IsNullOrWhiteSpace(siteKey)) return;
+        _states[siteKey] = state;
+    }
+
+    public void ClearSite(string siteKey)
+    {
+        if (string.IsNullOrWhiteSpace(siteKey)) return;
+        _states.TryRemove(siteKey, out _);
+    }
+
+    public async Task<DirectOverwriteRenameCapabilityState> GetOrProbeOnceAsync(
+        string siteKey,
+        Func<CancellationToken, Task<DirectOverwriteRenameCapabilityState>> probeManagedTempPairAsync,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(siteKey)) return DirectOverwriteRenameCapabilityState.Unknown;
+        if (_states.TryGetValue(siteKey, out var cached) && cached != DirectOverwriteRenameCapabilityState.Unknown)
+        {
+            return cached;
+        }
+
+        var sem = _probeLocks.GetOrAdd(siteKey, _ => new SemaphoreSlim(1, 1));
+        await sem.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_states.TryGetValue(siteKey, out cached) && cached != DirectOverwriteRenameCapabilityState.Unknown)
+            {
+                return cached;
+            }
+            DirectOverwriteRenameCapabilityState probed;
+            try
+            {
+                probed = await probeManagedTempPairAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // 一時通信障害やタイムアウトでは非対応と誤学習せず Unknown のまま返す
+                return DirectOverwriteRenameCapabilityState.Unknown;
+            }
+            if (probed != DirectOverwriteRenameCapabilityState.Unknown)
+            {
+                _states[siteKey] = probed;
+            }
+            return probed;
+        }
+        finally
+        {
+            sem.Release();
+        }
+    }
+}
+
+/// <summary>
+/// v2.7.5 (P2-02): 非協調的キャンセルにより切り離された旧通信タスクがまだバックグラウンドで完了待ちの間、
+/// 同一リモートパスへの重複変更操作を排他遮断しつつ、他の非競合パスの転送を妨げないガード。
+/// </summary>
+public sealed class InFlightPathOperationGuard
+{
+    private readonly ConcurrentDictionary<string, Task> _abandonedByPath = new(StringComparer.Ordinal);
+
+    public bool IsPathQuarantined(string? canonicalRemotePath)
+    {
+        if (string.IsNullOrWhiteSpace(canonicalRemotePath)) return false;
+        if (_abandonedByPath.TryGetValue(canonicalRemotePath, out var t))
+        {
+            if (t.IsCompleted)
+            {
+                _abandonedByPath.TryRemove(new KeyValuePair<string, Task>(canonicalRemotePath, t));
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    public int ActiveQuarantinedPathCount
+    {
+        get
+        {
+            int c = 0;
+            foreach (var kv in _abandonedByPath)
+            {
+                if (!kv.Value.IsCompleted) c++;
+            }
+            return c;
+        }
+    }
+
+    public void RegisterAbandonedPathOperation(string canonicalRemotePath, Task pendingOperation)
+    {
+        if (string.IsNullOrWhiteSpace(canonicalRemotePath) || pendingOperation == null || pendingOperation.IsCompleted) return;
+        _abandonedByPath[canonicalRemotePath] = pendingOperation;
+        _ = CleanupWhenCompletedAsync(canonicalRemotePath, pendingOperation);
+    }
+
+    private async Task CleanupWhenCompletedAsync(string path, Task pendingOperation)
+    {
+        try { await pendingOperation.ConfigureAwait(false); } catch { }
+        _abandonedByPath.TryRemove(new KeyValuePair<string, Task>(path, pendingOperation));
+    }
+}
+
+/// <summary>
+/// v2.7.5 (P2-02): 通信ライブラリが CancellationToken に応答しない場合でも、
+/// 工程全体タイムアウト予算を超過した時点で確実にワーカーを解放し、実際の未完了タスク (PendingTask) を返す実行ヘルパー。
+/// </summary>
+public static class BoundedStageTimeoutExecutor
+{
+    public readonly record struct BoundedExecutionResult<T>(
+        bool Completed,
+        bool TimedOutNonCooperatively,
+        T? Value,
+        Exception? Exception,
+        Task PendingTask);
+
+    public static async Task<BoundedExecutionResult<T>> ExecuteAsync<T>(
+        Func<CancellationToken, Task<T>> operationFactory,
+        TimeSpan? stageTimeout,
+        CancellationToken userCt)
+    {
+        if (!stageTimeout.HasValue || stageTimeout.Value <= TimeSpan.Zero)
+        {
+            var directTask = operationFactory(userCt);
+            T val = await directTask.ConfigureAwait(false);
+            return new BoundedExecutionResult<T>(true, false, val, null, directTask);
+        }
+
+        using var stageCts = CancellationTokenSource.CreateLinkedTokenSource(userCt);
+        stageCts.CancelAfter(stageTimeout.Value);
+        Task<T> opTask;
+        try
+        {
+            opTask = operationFactory(stageCts.Token);
+        }
+        catch (OperationCanceledException) when (userCt.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception syncEx)
+        {
+            return new BoundedExecutionResult<T>(false, false, default, syncEx, Task.CompletedTask);
+        }
+
+        // 協調キャンセルの完了を少し待つ猶予 (+150ms) を含めて強制タイムアウト監視
+        TimeSpan hardDeadline = stageTimeout.Value + TimeSpan.FromMilliseconds(150);
+        Task delayTask = Task.Delay(hardDeadline, userCt);
+        Task winner = await Task.WhenAny(opTask, delayTask).ConfigureAwait(false);
+
+        if (ReferenceEquals(winner, opTask))
+        {
+            try
+            {
+                T val = await opTask.ConfigureAwait(false);
+                return new BoundedExecutionResult<T>(true, false, val, null, opTask);
+            }
+            catch (OperationCanceledException) when (userCt.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new BoundedExecutionResult<T>(false, false, default, ex, opTask);
+            }
+        }
+
+        userCt.ThrowIfCancellationRequested();
+        // 非協調タスクがまだ実行中: 観測されない例外クラッシュを防ぎつつ実タスクを返して隔離へ渡す
+        _ = opTask.ContinueWith(static t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+        return new BoundedExecutionResult<T>(
+            Completed: false,
+            TimedOutNonCooperatively: true,
+            Value: default,
+            Exception: new TimeoutException($"工程が上限時間 ({stageTimeout.Value.TotalSeconds:0.0}s) 内に応答しなかったため接続を隔離しました。"),
+            PendingTask: opTask);
     }
 }
