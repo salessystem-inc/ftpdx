@@ -1,3 +1,10 @@
+## [2.7.3] - 2026-12-28
+
+### Add Missing `using System.Diagnostics;` in `AutoRecovery3Tests.cs` (Resolve CS0103 Across All 3 OSes)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Added `using System.Diagnostics;` for `Stopwatch.StartNew()` in `V270_P1_02_03_StandardSafe_PostPublishVerifyTimeoutAndFinalSwapUnknown_MarkDeferredRecoverableAndPreserveOld` (resolving CS0103).
+- All v2.7.0–v2.7.2 transfer speedups, 5-second watchdog heartbeats, stage-timeout socket quarantine, deferred reverify queue, Auto-Turbo 1-worker recovery, GUI fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.7.2] - 2026-12-28
 
 ### Fix `AutoCommand2SessionContext.QuarantineClientUntilCompleted` Method Name (Resolve CS1061, 969 Core + 46 Windows Tests)

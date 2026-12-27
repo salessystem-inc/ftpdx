@@ -1,3 +1,10 @@
+## [2.7.3] - 2026-12-28
+
+### `AutoRecovery3Tests.cs` の `using System.Diagnostics;` 補完（CS0103 解消・全 3 OS ビルド対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V270_P1_02_03_StandardSafe_PostPublishVerifyTimeoutAndFinalSwapUnknown_MarkDeferredRecoverableAndPreserveOld` 内の `Stopwatch.StartNew()` に対する `using System.Diagnostics;` を追加（CS0103 解消）。
+- v2.7.0〜v2.7.2 の高速転送・5 秒ハートビート・工程上限タイムアウト・ソケット隔離・遅延再検証キュー投入・Auto-Turbo 1 並列縮退復帰・GUI 手動復元引数順序＆失敗キャッシュ無効化および Schema 13・マニフェスト Schema 3 は維持。
+
 ## [2.7.2] - 2026-12-28
 
 ### `AutoCommand2SessionContext.QuarantineClientUntilCompleted` 呼び出し修正（CS1061 解消・Core 969 件＋Windows 46 件ビルド対応）
