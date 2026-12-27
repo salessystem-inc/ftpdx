@@ -1,3 +1,10 @@
+## [2.6.44] - 2026-12-27
+
+### WinForms `ListView` 実 HWND 生成による選択イベント検証修正（Core 962 件＋Windows 43 件全合格対応・Core エンジン非変更）
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**:
+  - `V2643_WinFormsRecoveryBoundaryAndSelectionSync_EnforcesMinHeightsAtExactBoundary_PreventsStaleAsyncOverwrite_AndClearsOnDeselect` において、WinForms `ListView` はネイティブ HWND 未生成状態では `SelectedIndexChanged`（`LVN_ITEMCHANGED`）を発火しないため、選択試験直前に `_ = lv.Handle; _ = lvCand.Handle; _ = txtDetail.Handle;` および `Application.DoEvents()` を追加し、実 Win32 `SysListView32` 上で選択・非同期結果非上書き・選択解除クリアを検証するよう修正。
+- `FtpTransferEngine.cs`・`RemoteStorageClients.cs`・`TransferPerformanceEngine.cs` は v2.6.42 とバイト単位で完全一致維持（`FtpTransferEngine.cs` は v2.6.34 以降非変更）。v2.6.43 のコンパクト判定／最低高さ配分整合・非同期再検証同期・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.43] - 2026-12-27
 
 ### 復旧保留確認のコンパクト判定／最低高さ配分の完全整合＆非同期再検証・選択状態の完全同期（GUI P2×2 解消・Core エンジン非変更）

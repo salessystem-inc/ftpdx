@@ -1633,7 +1633,13 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         }
         Assert.True(sawCompact && sawNormal, $"Expected sweep to observe both compact and normal modes (compact={sawCompact}, normal={sawNormal})");
 
-        // (2) Selection deselection + stale async inspection guard on real WinForms ListView!
+        // (2) Selection deselection + stale async inspection guard on real WinForms ListView HWND!
+        // WinForms ListView raises SelectedIndexChanged via Win32 LVN_ITEMCHANGED only once its native HWND is created.
+        _ = lv.Handle;
+        _ = lvCand.Handle;
+        _ = txtDetail.Handle;
+        Assert.True(lv.IsHandleCreated);
+
         var liveCache = new Dictionary<string, string>(StringComparer.Ordinal);
         lv.SelectedIndexChanged += (_, _) =>
         {
@@ -1650,11 +1656,13 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         };
 
         lviA.Selected = true;
+        System.Windows.Forms.Application.DoEvents();
         Assert.Equal("Selected:entry-A", txtDetail.Text);
 
         // User switches selection to entry-B while entry-A's async inspection is in flight
         lviA.Selected = false;
         lviB.Selected = true;
+        System.Windows.Forms.Application.DoEvents();
         Assert.Equal("Selected:entry-B", txtDetail.Text);
 
         // entry-A's async inspection finishes -> cache updated, but B's screen MUST NOT be overwritten!
@@ -1668,6 +1676,7 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
 
         // Deselect all -> old entry-B detail MUST be cleared cleanly!
         lviB.Selected = false;
+        System.Windows.Forms.Application.DoEvents();
         Assert.Equal(LocalizationManager.T("recovery.inspect_hint"), txtDetail.Text);
     }
 }

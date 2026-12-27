@@ -1,3 +1,10 @@
+## [2.6.44] - 2026-12-27
+
+### Create Real Win32 `ListView` HWND for Selection Event Regression Test (962 Core + 43 Windows Tests, Core Engine Untouched)
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**:
+  - Updated `V2643_WinFormsRecoveryBoundaryAndSelectionSync_EnforcesMinHeightsAtExactBoundary_PreventsStaleAsyncOverwrite_AndClearsOnDeselect` to force native HWND creation (`_ = lv.Handle; _ = lvCand.Handle; _ = txtDetail.Handle;`) and pump `Application.DoEvents()` so Win32 `SysListView32` raises `LVN_ITEMCHANGED` / `SelectedIndexChanged` during selection, stale async inspection guard, and deselection assertions.
+- `FtpTransferEngine.cs`, `RemoteStorageClients.cs`, and `TransferPerformanceEngine.cs` remain byte-identical to v2.6.42 (`FtpTransferEngine.cs` untouched since v2.6.34); all v2.6.43 GUI fixes, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.43] - 2026-12-27
 
 ### Align Compact Recovery Threshold With Minimum-First Height Allocation & Sync Async Inspection / Selection State (GUI P2×2, Core Engine Untouched)
