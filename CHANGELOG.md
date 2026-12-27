@@ -1,3 +1,14 @@
+## [2.6.40] - 2026-12-27
+
+### 極小縦幅時の復旧ペイン高さ配分修正＆WinForms `TabControl` 実 HWND レイアウト検証修正（Core 958 件＋Windows 41 件全合格対応）
+- **`src/FTPDX.Core/ThemePalette.cs`**:
+  - `DialogLayoutPolicy.ComputeResponsiveRecoveryPaneHeights()` で `usable` が 90px 未満の極小縦幅時に `Math.Max(90, ...)` で過大見積もりし、保留一覧（`Dock.Fill`）の領域を圧迫していた計算を修正。常に実際の利用可能高 `usable` に厳密比例配分（40% / 38% / 22%）するよう改善。
+- **`MainForm.cs`**:
+  - `ShowPendingRecoveryDialog()` の `SyncPendingRecoveryPaneHeights()` 内で候補一覧・詳細欄の高さ更新直後に `tabPending.PerformLayout()` を明示呼び出しするよう改善。
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**:
+  - `V2638_WinFormsRecoveryDialogLayout_KeepsEntriesCandidatesDetailAndFooterButtonsVisibleAtCompactHighDpiHeight` において、非表示フォームの `TabControl` が `TCM_ADJUSTRECT` で `TabPage` 領域を算出できるよう `tabs.Handle`・`tabPending.Handle` 生成および `tabPending.PerformLayout()` を実行するよう修正。
+- `FtpTransferEngine.cs` は変更なし（v2.6.34 と同一維持）。v2.6.38 の S3／WebDAV 構造化例外・復旧保留確認および Avalonia 狭幅レイアウト改善・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.39] - 2026-12-27
 
 ### WebDAV 一覧 207 例外テストの派生型整合（`RemotePathOperationIOException`・Core 958 件＋Windows 41 件全合格対応）

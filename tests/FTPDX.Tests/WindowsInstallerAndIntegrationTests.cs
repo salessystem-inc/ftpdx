@@ -1353,18 +1353,26 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         form.Controls.Add(tabs);
         form.Controls.Add(btnBar);
 
+        // Create real Win32 HWNDs for Form, TabControl, and TabPage so TabControl computes DisplayRectangle via TCM_ADJUSTRECT
         _ = form.Handle;
+        _ = tabs.Handle;
+        tabs.SelectedTab = tabPending;
+        _ = tabPending.Handle;
         form.PerformLayout();
+        tabs.PerformLayout();
+        tabPending.PerformLayout();
 
         int availH = tabPending.ClientSize.Height - tabPending.Padding.Vertical;
         var (_, candH, detailH) = DialogLayoutPolicy.ComputeResponsiveRecoveryPaneHeights(availH, lblCand.Height, scale: 1.0);
         lvCand.Height = candH;
         txtDetail.Height = detailH;
+        tabPending.PerformLayout();
         form.PerformLayout();
 
-        Assert.True(lv.Height >= 40, $"Entries ListView collapsed at compact height: {lv.Height}");
-        Assert.True(lvCand.Height >= 44, $"Candidates ListView collapsed at compact height: {lvCand.Height}");
-        Assert.True(txtDetail.Height >= 28, $"Detail TextBox collapsed at compact height: {txtDetail.Height}");
+        string diag = $"form={form.ClientSize}, tabs={tabs.Size}, tabPending={tabPending.ClientSize}, availH={availH}, lblCand={lblCand.Height}, lv={lv.Height}, cand={lvCand.Height}, detail={txtDetail.Height}";
+        Assert.True(lv.Height >= 40, $"Entries ListView collapsed at compact height: {diag}");
+        Assert.True(lvCand.Height >= 44, $"Candidates ListView collapsed at compact height: {diag}");
+        Assert.True(txtDetail.Height >= 28, $"Detail TextBox collapsed at compact height: {diag}");
         Assert.True(btnBar.Bottom <= form.ClientSize.Height, $"Footer button bar clipped: Bottom={btnBar.Bottom} > {form.ClientSize.Height}");
         Assert.False(lv.Bounds.IntersectsWith(lvCand.Bounds));
         Assert.False(lvCand.Bounds.IntersectsWith(txtDetail.Bounds));

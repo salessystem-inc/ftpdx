@@ -218,7 +218,11 @@ public static class DialogLayoutPolicy
         double scale = 1.0)
     {
         double s = scale > 0.5 ? scale : 1.0;
-        int usable = Math.Max(90, availableBodyHeight - Math.Max(0, headerAndChromeHeight));
+        int usable = Math.Max(0, availableBodyHeight - Math.Max(0, headerAndChromeHeight));
+        if (usable <= 0)
+        {
+            return (0, 0, 0);
+        }
         int desiredCand = (int)Math.Round(145 * s);
         int desiredDetail = (int)Math.Round(82 * s);
         int desiredEntries = (int)Math.Round(170 * s);
@@ -228,22 +232,10 @@ public static class DialogLayoutPolicy
             return (usable - desiredCand - desiredDetail, desiredCand, desiredDetail);
         }
 
-        // 狭縦幅・高DPI環境: 3領域を 40% / 38% / 22% で比例配分し、いずれも確実に表示領域を残す
-        int detailH = Math.Clamp((int)Math.Round(usable * 0.22), Math.Min(36, usable / 4), desiredDetail);
-        int candH = Math.Clamp((int)Math.Round(usable * 0.38), Math.Min(48, usable / 3), desiredCand);
-        int entriesH = Math.Max(Math.Min(48, usable / 3), usable - candH - detailH);
-        // 合計が usable を超えないよう微調整
-        int overflow = (entriesH + candH + detailH) - usable;
-        if (overflow > 0)
-        {
-            int trimDetail = Math.Min(overflow, Math.Max(0, detailH - 28));
-            detailH -= trimDetail;
-            overflow -= trimDetail;
-            int trimCand = Math.Min(overflow, Math.Max(0, candH - 36));
-            candH -= trimCand;
-            overflow -= trimCand;
-            entriesH = Math.Max(28, entriesH - overflow);
-        }
+        // 狭縦幅・高DPI環境: 実利用可能高 usable を過大見積もりせず 40% / 38% / 22% で比例配分する
+        int detailH = Math.Min(desiredDetail, (int)Math.Round(usable * 0.22));
+        int candH = Math.Min(desiredCand, (int)Math.Round(usable * 0.38));
+        int entriesH = Math.Max(0, usable - candH - detailH);
         return (entriesH, candH, detailH);
     }
 

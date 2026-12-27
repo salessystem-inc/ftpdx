@@ -1,3 +1,14 @@
+## [2.6.40] - 2026-12-27
+
+### Fix Tiny-Viewport Recovery Pane Height Clamping & WinForms `TabControl` Real-HWND Layout Test (958 Core + 41 Windows Tests)
+- **`src/FTPDX.Core/ThemePalette.cs`**:
+  - Fixed `DialogLayoutPolicy.ComputeResponsiveRecoveryPaneHeights()` so very small viewports (< 90px usable height) no longer inflate `usable` to 90px and squeeze the docked Entries list; panes now strictly partition actual usable height (40% / 38% / 22%).
+- **`MainForm.cs`**:
+  - Added explicit `tabPending.PerformLayout()` after updating `lvCandidates.Height` and `txtDetail.Height` inside `SyncPendingRecoveryPaneHeights()`.
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**:
+  - Updated `V2638_WinFormsRecoveryDialogLayout_KeepsEntriesCandidatesDetailAndFooterButtonsVisibleAtCompactHighDpiHeight` to create real Win32 HWNDs for `TabControl` and `TabPage` (`tabs.Handle`, `tabPending.Handle`) and call `tabPending.PerformLayout()` so `TCM_ADJUSTRECT` sizes the tab page before measuring.
+- `FtpTransferEngine.cs` remains untouched (identical to v2.6.34); all v2.6.38 S3/WebDAV structured exception fixes, Recovery/Avalonia layout improvements, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.39] - 2026-12-27
 
 ### Align WebDAV 207 Listing Tests With `RemotePathOperationIOException` Subclass (958 Core + 41 Windows Tests)
