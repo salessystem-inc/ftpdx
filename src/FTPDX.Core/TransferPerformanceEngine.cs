@@ -621,20 +621,22 @@ public static class TransferConcurrencyPolicy
             if (includeNonRetryableTransferException && cur is NonRetryableTransferException)
                 return true;
 
-            // ファイル単位・コマンド単位のプロトコル拒否例外やファイル系 SFTP 例外には
-            // ユーザーファイル名／パスが含まれるため、メッセージ文字列からのセキュリティ拒否推定は行わない。
-            bool isFileOrCommandProtocolException =
+            // v2.6.41 (P2-01): ファイル単位・パス操作単位の構造化例外 (RemotePathOperationIOException /
+            // RemoteProtocolRejectionException / FtpCommandException / SFTP ファイル系例外) には
+            // 対象パスやサーバー自由記述応答文が含まれるため、メッセージ文字列からのセキュリティ拒否推定を行わない。
+            // 真の TLS 証明書拒否・SSH ホスト鍵不一致・平文ダウングレード拒否・認証失効は
+            // RemoteSecurityRejectionException / AuthenticationException / RemoteAuthenticationException 等の型で判定する
+            // (InnerException に内包されている場合も本ループの次反復で確実に捕捉する)。
+            bool isStructuredFileOrOperationException =
+                cur is RemotePathOperationIOException ||
                 cur is RemoteProtocolRejectionException ||
                 cur is FtpCommandException ||
                 cur is Renci.SshNet.Common.SftpPathNotFoundException ||
                 cur is Renci.SshNet.Common.SftpPermissionDeniedException;
 
-            if (!isFileOrCommandProtocolException)
+            if (!isStructuredFileOrOperationException)
             {
-                string candidateText = cur is RemotePathOperationIOException pathIoEx
-                    ? pathIoEx.Reason
-                    : cur.Message;
-                string sanitized = StripPathAndFileNameTokensForSecurityCheck(candidateText);
+                string sanitized = StripPathAndFileNameTokensForSecurityCheck(cur.Message);
                 if (sanitized.Length > 0 && ContainsUnambiguousSecurityRejectionPhrase(sanitized))
                 {
                     return true;

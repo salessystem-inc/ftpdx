@@ -254,3 +254,84 @@ public readonly record struct DialogMonitorSignature(
     int WorkAreaWidth,
     int WorkAreaHeight,
     int ScalePercent);
+
+/// <summary>
+/// v2.6.41 (P2-02): 復旧保留確認画面の通常3領域表示と極小画面向けコンパクトタブ切替表示の判定結果。
+/// </summary>
+public readonly record struct RecoveryPaneLayoutPlan(
+    bool UseCompactTabbedMode,
+    int EntriesHeight,
+    int CandidatesHeight,
+    int DetailHeight);
+
+/// <summary>
+/// v2.6.41 (P2-02 / P2-03): 復旧保留確認のコンパクトレイアウト判定および一覧選択と全文詳細欄の同期ロジック。
+/// Windows (WinForms) と macOS / Linux (Avalonia) で共有し、Core 回帰テストで直接検証可能にする。
+/// </summary>
+public static class RecoveryAndDetailLayoutHelper
+{
+    /// <summary>
+    /// 3領域（保留一覧・復旧候補一覧・詳細表示）のそれぞれに実用的な最小高さを確保できる場合は通常表示、
+    /// 確保できない極小画面／高 DPI 環境（例: 1280x720@200%・250%）のみコンパクトタブ切替表示を返す。
+    /// </summary>
+    public static RecoveryPaneLayoutPlan ComputeRecoveryPaneLayout(
+        int availableBodyHeight,
+        int headerAndChromeHeight,
+        double scale = 1.0)
+    {
+        double s = scale > 0.5 ? scale : 1.0;
+        int usable = Math.Max(0, availableBodyHeight - Math.Max(0, headerAndChromeHeight));
+        int minPracticalEntries = (int)Math.Round(72 * s);
+        int minPracticalCandidates = (int)Math.Round(72 * s);
+        int minPracticalDetail = (int)Math.Round(54 * s);
+        int minThreePaneTotal = minPracticalEntries + minPracticalCandidates + minPracticalDetail;
+
+        if (usable < minThreePaneTotal)
+        {
+            return new RecoveryPaneLayoutPlan(
+                UseCompactTabbedMode: true,
+                EntriesHeight: usable,
+                CandidatesHeight: usable,
+                DetailHeight: usable);
+        }
+
+        var (eH, cH, dH) = DialogLayoutPolicy.ComputeResponsiveRecoveryPaneHeights(
+            availableBodyHeight, headerAndChromeHeight, s);
+        return new RecoveryPaneLayoutPlan(
+            UseCompactTabbedMode: false,
+            EntriesHeight: eH,
+            CandidatesHeight: cH,
+            DetailHeight: dH);
+    }
+
+    /// <summary>
+    /// v2.6.41 (P2-03): 選択行全文詳細欄の表示状態を一元決定する。
+    /// 選択がない場合や一覧が空になった場合は必ず IsVisible=false・Text="" を返し、古いファイル詳細の残留を防ぐ。
+    /// </summary>
+    public static (bool IsVisible, string Text) ResolveDetailStripState(string? activeDetailText)
+    {
+        if (string.IsNullOrWhiteSpace(activeDetailText))
+        {
+            return (false, "");
+        }
+        return (true, activeDetailText.Trim());
+    }
+
+    /// <summary>
+    /// 復旧保留一覧と復旧候補一覧の共有詳細欄について、最後に選択されたアクティブ一覧を優先しつつ、
+    /// 選択解除・一覧クリア・復旧完了時は確実に非表示へ戻す。
+    /// </summary>
+    public static (bool IsVisible, string Text) ResolvePendingRecoveryDetail(
+        bool preferCandidate,
+        string? selectedEntryDetail,
+        string? selectedCandidateDetail)
+    {
+        if (preferCandidate && !string.IsNullOrWhiteSpace(selectedCandidateDetail))
+            return (true, selectedCandidateDetail.Trim());
+        if (!string.IsNullOrWhiteSpace(selectedEntryDetail))
+            return (true, selectedEntryDetail.Trim());
+        if (!string.IsNullOrWhiteSpace(selectedCandidateDetail))
+            return (true, selectedCandidateDetail.Trim());
+        return (false, "");
+    }
+}

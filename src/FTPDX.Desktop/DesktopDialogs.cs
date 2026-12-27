@@ -771,28 +771,37 @@ internal static class DesktopDialogs
             IsVisible = false,
             Child = WrapHeaderInBoundedScroll(lblSelectedPreviewDetail, maxHeight: 54)
         };
-        topList.SelectionChanged += (_, _) =>
+        var tabTopItem = new TabItem { Header = T("preview.tab_top", preview.TopEntries.Count), Content = topList };
+        var tabFilesItem = new TabItem { Header = T("preview.tab_files", preview.Jobs.Count), Content = filesList };
+        var tabs = new TabControl();
+        tabs.Items.Add(tabTopItem);
+        tabs.Items.Add(tabFilesItem);
+
+        // v2.6.41 (P2-03): アクティブタブと選択状態を一元同期し、選択解除やタブ切替時に古い詳細が残らないようにする。
+        void SyncPreviewSelectedDetail()
         {
-            if (topList.SelectedItem is PreviewTopEntry te)
+            string? detail = null;
+            if (ReferenceEquals(tabs.SelectedItem, tabFilesItem))
             {
-                lblSelectedPreviewDetail.Text = $"{te.TopName} -> {te.DestPath} ({te.FileCount:N0} files / {ThemePalette.FormatBytes(te.TotalBytes)})";
-                previewDetailBorder.IsVisible = true;
+                if (filesList.SelectedItem is PreviewJobDisplayRow jr)
+                    detail = $"[{jr.Action}] {jr.Src} -> {jr.Dst} ({jr.Size})";
             }
-        };
-        filesList.SelectionChanged += (_, _) =>
-        {
-            if (filesList.SelectedItem is PreviewJobDisplayRow jr)
+            else
             {
-                lblSelectedPreviewDetail.Text = $"[{jr.Action}] {jr.Src} -> {jr.Dst} ({jr.Size})";
-                previewDetailBorder.IsVisible = true;
+                if (topList.SelectedItem is PreviewTopEntry te)
+                    detail = $"{te.TopName} -> {te.DestPath} ({te.FileCount:N0} files / {ThemePalette.FormatBytes(te.TotalBytes)})";
             }
-        };
+            var (visible, text) = RecoveryAndDetailLayoutHelper.ResolveDetailStripState(detail);
+            lblSelectedPreviewDetail.Text = text;
+            previewDetailBorder.IsVisible = visible;
+        }
+        topList.SelectionChanged += (_, _) => SyncPreviewSelectedDetail();
+        filesList.SelectionChanged += (_, _) => SyncPreviewSelectedDetail();
+        tabs.SelectionChanged += (_, _) => SyncPreviewSelectedDetail();
+        SyncPreviewSelectedDetail();
+
         DockPanel.SetDock(previewDetailBorder, Dock.Bottom);
         root.Children.Add(previewDetailBorder);
-
-        var tabs = new TabControl();
-        tabs.Items.Add(new TabItem { Header = T("preview.tab_top", preview.TopEntries.Count), Content = topList });
-        tabs.Items.Add(new TabItem { Header = T("preview.tab_files", preview.Jobs.Count), Content = filesList });
         root.Children.Add(tabs);
 
         dlg.Content = root;
@@ -1039,24 +1048,31 @@ internal static class DesktopDialogs
         }
 
         Action<string?>? refreshRetainedHistoryUi = null;
+        Action? syncPendingSelectedDetail = null;
         async Task ReloadEntriesAsync()
         {
             batchLiveStatuses.Clear();
             entries.Clear();
             candidates.Clear();
             lastStatus = null;
+            syncPendingSelectedDetail?.Invoke();
             try
             {
                 var latest = await engine.GetPendingRecoveryEntriesAsync();
                 foreach (var e in latest) entries.Add(e);
                 if (entries.Count > 0) lvEntries.SelectedIndex = 0;
-                else lblHint.Text = T("recovery.none");
+                else
+                {
+                    lvEntries.SelectedIndex = -1;
+                    lblHint.Text = T("recovery.none");
+                }
             }
             catch (Exception ex)
             {
                 await ShowMessageAsync(dlg, T("recovery.title"), T("recovery.load_err", ex.Message), theme, isError: true);
             }
             refreshRetainedHistoryUi?.Invoke(null);
+            syncPendingSelectedDetail?.Invoke();
             RefreshButtons();
         }
 
@@ -1332,22 +1348,32 @@ internal static class DesktopDialogs
             IsVisible = false,
             Child = WrapHeaderInBoundedScroll(lblSelectedPendingFull, maxHeight: 48)
         };
+        // v2.6.41 (P2-03): 保留一覧・候補一覧の共有詳細欄を一元管理し、選択解除・一覧クリア・復旧完了時に古い詳細を確実に消去する。
+        bool preferCandidateDetail = false;
+        syncPendingSelectedDetail = () =>
+        {
+            string? entryText = lvEntries.SelectedItem is UploadJournalEntry selE
+                ? $"{selE.RemotePath} [{selE.State}] {selE.ManualReviewBlockingReason}".Trim()
+                : null;
+            string? candText = lvCandidates.SelectedItem is FtpTransferEngine.RecoveryCandidateItem selC
+                ? $"[{selC.Kind}] {selC.RemotePath} ({selC.Existence}, {(selC.Size >= 0 ? ThemePalette.FormatBytes(selC.Size) : "-")})"
+                : null;
+            var (visible, text) = RecoveryAndDetailLayoutHelper.ResolvePendingRecoveryDetail(
+                preferCandidateDetail, entryText, candText);
+            lblSelectedPendingFull.Text = text;
+            selectedPendingDetail.IsVisible = visible;
+        };
         lvEntries.SelectionChanged += (_, _) =>
         {
-            if (lvEntries.SelectedItem is UploadJournalEntry selE)
-            {
-                lblSelectedPendingFull.Text = $"{selE.RemotePath} [{selE.State}] {selE.ManualReviewBlockingReason}";
-                selectedPendingDetail.IsVisible = true;
-            }
+            preferCandidateDetail = false;
+            syncPendingSelectedDetail();
         };
         lvCandidates.SelectionChanged += (_, _) =>
         {
-            if (lvCandidates.SelectedItem is FtpTransferEngine.RecoveryCandidateItem selC)
-            {
-                lblSelectedPendingFull.Text = $"[{selC.Kind}] {selC.RemotePath} ({selC.Existence}, {(selC.Size >= 0 ? ThemePalette.FormatBytes(selC.Size) : "-")})";
-                selectedPendingDetail.IsVisible = true;
-            }
+            preferCandidateDetail = lvCandidates.SelectedItem != null;
+            syncPendingSelectedDetail();
         };
+        syncPendingSelectedDetail();
 
         var centerGrid = new Grid { RowDefinitions = RowDefinitions.Parse("*,Auto,4,*,Auto") };
         Grid.SetRow(lvEntries, 0);
@@ -1360,6 +1386,17 @@ internal static class DesktopDialogs
         centerGrid.Children.Add(centerSplitter);
         centerGrid.Children.Add(lvCandidates);
         centerGrid.Children.Add(selectedPendingDetail);
+
+        // v2.6.41 (P2-02): 極小画面・高DPI (1280x720@200%/250%等) で 3 領域の実用最小高さを確保できない場合のみ
+        // 同一コントロールを無損失でコンパクトサブタブへ切り替える。
+        var compactPendingTabs = new TabControl();
+        var compactEntriesTab = new TabItem { Header = T("recovery.col_path") };
+        var compactCandidatesTab = new TabItem { Header = T("recovery.cand_header").TrimEnd(':', '：') };
+        var compactDetailStack = new StackPanel { Spacing = 6, Margin = new Thickness(2) };
+        var compactDetailTab = new TabItem { Header = T("recovery.col_note"), Content = WrapInBodyScroll(compactDetailStack) };
+        compactPendingTabs.Items.Add(compactEntriesTab);
+        compactPendingTabs.Items.Add(compactCandidatesTab);
+        compactPendingTabs.Items.Add(compactDetailTab);
 
         var lblRetainedDesc = new TextBlock
         {
@@ -1489,14 +1526,19 @@ internal static class DesktopDialogs
             IsVisible = false,
             Child = WrapHeaderInBoundedScroll(lblRetainedSelectedDetail, maxHeight: 54)
         };
-        lvRetained.SelectionChanged += (_, _) =>
+        // v2.6.41 (P2-03): 保全履歴の選択解除・再検証更新・一覧クリア時に詳細欄を同期・消去する。
+        void SyncRetainedSelectedDetail()
         {
-            if (lvRetained.SelectedItem is ValueTuple<string, string, bool, string, string, string> row)
-            {
-                lblRetainedSelectedDetail.Text = $"{row.Item1} -> {row.Item2} | {row.Item4} | {row.Item6}";
-                retainedSelectedBorder.IsVisible = true;
-            }
-        };
+            string? detail = lvRetained.SelectedItem is ValueTuple<string, string, bool, string, string, string> row
+                ? $"{row.Item1} -> {row.Item2} | {row.Item4} | {row.Item6}"
+                : null;
+            var (visible, text) = RecoveryAndDetailLayoutHelper.ResolveDetailStripState(detail);
+            lblRetainedSelectedDetail.Text = text;
+            retainedSelectedBorder.IsVisible = visible;
+        }
+        lvRetained.SelectionChanged += (_, _) => SyncRetainedSelectedDetail();
+        SyncRetainedSelectedDetail();
+
         var retainedDescScroll = WrapHeaderInBoundedScroll(lblRetainedDesc, maxHeight: 64, margin: new Thickness(0, 2, 0, 4));
         var retainedPanel = new DockPanel();
         DockPanel.SetDock(retainedDescScroll, Dock.Top);
@@ -1512,10 +1554,66 @@ internal static class DesktopDialogs
         var tabs = new TabControl();
         tabs.Items.Add(tabPending);
         tabs.Items.Add(tabRetained);
+        tabs.SelectionChanged += (_, _) =>
+        {
+            syncPendingSelectedDetail?.Invoke();
+            SyncRetainedSelectedDetail();
+        };
         root.Children.Add(tabs);
+
+        bool isCompactPendingLayout = false;
+        void SyncRecoveryResponsiveLayout()
+        {
+            double winH = dlg.Bounds.Height > 40 ? dlg.Bounds.Height : (double.IsNaN(dlg.Height) ? 620.0 : dlg.Height);
+            double availTabH = tabs.Bounds.Height > 40 ? Math.Max(0, tabs.Bounds.Height - 36.0) : Math.Max(0, winH - 180.0);
+            var plan = RecoveryAndDetailLayoutHelper.ComputeRecoveryPaneLayout((int)Math.Round(availTabH), 36, 1.0);
+            descScroll.MaxHeight = plan.UseCompactTabbedMode ? 44 : 68;
+            if (plan.UseCompactTabbedMode == isCompactPendingLayout) return;
+            isCompactPendingLayout = plan.UseCompactTabbedMode;
+            if (isCompactPendingLayout)
+            {
+                centerGrid.Children.Clear();
+                lvEntries.MinHeight = 40;
+                lvCandidates.MinHeight = 40;
+                hintScroll.MaxHeight = double.PositiveInfinity;
+                compactEntriesTab.Content = lvEntries;
+                compactCandidatesTab.Content = lvCandidates;
+                compactDetailStack.Children.Clear();
+                compactDetailStack.Children.Add(hintScroll);
+                compactDetailStack.Children.Add(selectedPendingDetail);
+                tabPending.Content = compactPendingTabs;
+            }
+            else
+            {
+                compactEntriesTab.Content = null;
+                compactCandidatesTab.Content = null;
+                compactDetailStack.Children.Clear();
+                lvEntries.MinHeight = 56;
+                lvCandidates.MinHeight = 56;
+                hintScroll.MaxHeight = 84;
+                Grid.SetRow(lvEntries, 0);
+                Grid.SetRow(hintScroll, 1);
+                Grid.SetRow(centerSplitter, 2);
+                Grid.SetRow(lvCandidates, 3);
+                Grid.SetRow(selectedPendingDetail, 4);
+                centerGrid.Children.Add(lvEntries);
+                centerGrid.Children.Add(hintScroll);
+                centerGrid.Children.Add(centerSplitter);
+                centerGrid.Children.Add(lvCandidates);
+                centerGrid.Children.Add(selectedPendingDetail);
+                tabPending.Content = centerGrid;
+            }
+        }
+        dlg.Opened += (_, _) => SyncRecoveryResponsiveLayout();
+        dlg.SizeChanged += (_, _) => SyncRecoveryResponsiveLayout();
+        dlg.ScalingChanged += (_, _) => SyncRecoveryResponsiveLayout();
 
         refreshRetainedHistoryUi = (oneShotFreshRunToken) =>
         {
+            (string AuxPath, string TargetPath, string ManifestPath)? prevSelectedKey =
+                lvRetained.SelectedItem is ValueTuple<string, string, bool, string, string, string> prevRow
+                    ? (prevRow.Item1, prevRow.Item2, prevRow.Item6)
+                    : null;
             RetainedPreservationLoadResult loadRes;
             try
             {
@@ -1556,6 +1654,26 @@ internal static class DesktopDialogs
             }
             tabPending.Header = T("recovery.tab_pending", entries.Count);
             tabRetained.Header = T("recovery.tab_retained", retainedRows.Count);
+            if (prevSelectedKey.HasValue)
+            {
+                int matchIdx = -1;
+                for (int ri = 0; ri < retainedRows.Count; ri++)
+                {
+                    if (string.Equals(retainedRows[ri].AuxPath, prevSelectedKey.Value.AuxPath, StringComparison.Ordinal) &&
+                        string.Equals(retainedRows[ri].TargetPath, prevSelectedKey.Value.TargetPath, StringComparison.Ordinal) &&
+                        string.Equals(retainedRows[ri].ManifestPath, prevSelectedKey.Value.ManifestPath, StringComparison.Ordinal))
+                    {
+                        matchIdx = ri;
+                        break;
+                    }
+                }
+                lvRetained.SelectedIndex = matchIdx;
+            }
+            else
+            {
+                lvRetained.SelectedIndex = -1;
+            }
+            SyncRetainedSelectedDetail();
             btnOpenPreservedDir.IsEnabled = retainedRows.Count > 0 || loadRes.UnverifiableCount > 0 || Directory.Exists(FtpTransferEngine.GetRecoveryPreservationRootDirectory());
             btnVerifyFullAsync.IsEnabled = currentRetainedHistory.Count > 0;
         };

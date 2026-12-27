@@ -66,15 +66,29 @@ public sealed class RemotePathOperationIOException : IOException
 {
     public string Reason { get; }
     public string RemotePath { get; }
+    public int? HttpStatusCode { get; }
+    public string? ProtocolErrorCode { get; }
+    public string? ServerMessage { get; }
 
     public RemotePathOperationIOException(
         string reason,
         string remotePath,
-        Exception? inner = null)
-        : base(string.IsNullOrWhiteSpace(remotePath) ? reason : $"{reason}: {remotePath}", inner)
+        Exception? inner = null,
+        int? httpStatusCode = null,
+        string? protocolErrorCode = null,
+        string? serverMessage = null,
+        string? displayMessage = null)
+        : base(
+            !string.IsNullOrWhiteSpace(displayMessage)
+                ? displayMessage
+                : (string.IsNullOrWhiteSpace(remotePath) ? reason : $"{reason}: {remotePath}"),
+            inner)
     {
         Reason = reason ?? "";
         RemotePath = remotePath ?? "";
+        HttpStatusCode = httpStatusCode;
+        ProtocolErrorCode = string.IsNullOrWhiteSpace(protocolErrorCode) ? null : protocolErrorCode.Trim();
+        ServerMessage = string.IsNullOrWhiteSpace(serverMessage) ? null : serverMessage.Trim();
     }
 }
 
@@ -6759,9 +6773,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             }
         }
 
-        if (resp.StatusCode == HttpStatusCode.Unauthorized ||
-            s3Code is "InvalidAccessKeyId" or "SignatureDoesNotMatch" or "ExpiredToken" or "InvalidToken"
-                or "InvalidClientTokenId" or "TokenRefreshRequired" or "InvalidSecurity")
+        if (resp.StatusCode == HttpStatusCode.Unauthorized || IsS3AuthenticationErrorCode(s3Code))
         {
             throw new RemoteAuthenticationException($"Amazon S3 認証エラー ({detail}): {context}");
         }
@@ -6780,7 +6792,16 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
                 $"Amazon S3 リクエスト拒否 ({detail}): {context}");
         }
 
-        throw new RemotePathOperationIOException($"Amazon S3 サーバーエラー ({detail})", context);
+        string structuredReason = string.IsNullOrEmpty(s3Code)
+            ? $"Amazon S3 サーバーエラー ({(int)resp.StatusCode} {resp.ReasonPhrase})"
+            : $"Amazon S3 サーバーエラー ({(int)resp.StatusCode} {s3Code})";
+        throw new RemotePathOperationIOException(
+            reason: structuredReason,
+            remotePath: context,
+            httpStatusCode: (int)resp.StatusCode,
+            protocolErrorCode: s3Code,
+            serverMessage: s3Msg,
+            displayMessage: $"Amazon S3 サーバーエラー ({detail}): {context}");
     }
 
     public async Task<FtpProfile?> ConnectAsync(
@@ -6888,34 +6909,50 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         return (ex, sz, mod);
     }
 
+    internal static bool IsS3AuthenticationErrorCode(string? s3Code)
+        => s3Code is "InvalidAccessKeyId" or "SignatureDoesNotMatch" or "ExpiredToken" or "InvalidToken"
+            or "InvalidClientTokenId" or "TokenRefreshRequired" or "InvalidSecurity";
+
     internal static (bool Success, string ETag, string ErrorMessage) ParseCopyObjectResultXml(string xml)
+    {
+        var r = ParseCopyObjectResultXmlDetailed(xml);
+        return (r.Success, r.ETag, r.DisplayError);
+    }
+
+    /// <summary>
+    /// v2.6.41 (P2-01): CopyObject 応答 XML の構造化エラーコード (ErrorCode) と
+    /// サーバー自由記述メッセージ (ServerMessage) を分離して解析する。
+    /// </summary>
+    internal static (bool Success, string ETag, string ErrorCode, string ServerMessage, string DisplayError)
+        ParseCopyObjectResultXmlDetailed(string xml)
     {
         if (string.IsNullOrWhiteSpace(xml))
         {
-            return (false, "", "CopyObject 応答ボディが空です。");
+            return (false, "", "EmptyBody", "", "CopyObject 応答ボディが空です。");
         }
         try
         {
             var doc = XDocument.Parse(xml);
             var root = doc.Root;
-            if (root == null) return (false, "", "CopyObject 応答 XML にルート要素がありません。");
+            if (root == null) return (false, "", "MissingRoot", "", "CopyObject 応答 XML にルート要素がありません。");
             if (string.Equals(root.Name.LocalName, "Error", StringComparison.OrdinalIgnoreCase) ||
                 doc.Descendants().Any(e => string.Equals(e.Name.LocalName, "Error", StringComparison.OrdinalIgnoreCase)))
             {
                 string code = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Code")?.Value?.Trim() ?? "UnknownError";
                 string msg = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Message")?.Value?.Trim() ?? "";
-                return (false, "", $"{code}: {msg}".TrimEnd(':', ' '));
+                string display = string.IsNullOrEmpty(msg) ? code : $"{code}: {msg}";
+                return (false, "", code, msg, display);
             }
             if (!string.Equals(root.Name.LocalName, "CopyObjectResult", StringComparison.OrdinalIgnoreCase))
             {
-                return (false, "", $"予期しない CopyObject 応答ルート要素: {root.Name.LocalName}");
+                return (false, "", "UnexpectedRootElement", "", $"予期しない CopyObject 応答ルート要素: {root.Name.LocalName}");
             }
             string etag = (doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "ETag")?.Value ?? "").Trim().Trim('"');
-            return (true, etag, "");
+            return (true, etag, "", "", "");
         }
         catch (Exception ex)
         {
-            return (false, "", $"CopyObject 応答 XML の解析に失敗しました: {ex.Message}");
+            return (false, "", "XmlParseError", ex.Message, $"CopyObject 応答 XML の解析に失敗しました: {ex.Message}");
         }
     }
 
@@ -7078,10 +7115,24 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
 
         string body = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(
             copyResp, $"CopyObject {srcBucket}/{srcKey} -> {dstBucket}/{dstKey}", "Amazon S3", ct);
-        var (xmlOk, copyETag, xmlErr) = ParseCopyObjectResultXml(body);
+        var (xmlOk, copyETag, xmlErrCode, xmlServerMsg, xmlDisplayErr) = ParseCopyObjectResultXmlDetailed(body);
         if (!xmlOk)
         {
-            throw new RemotePathOperationIOException($"Amazon S3 CopyObject 検証に失敗しました ({xmlErr})", $"{srcBucket}/{srcKey} -> {dstBucket}/{dstKey}");
+            string copyTarget = $"{srcBucket}/{srcKey} -> {dstBucket}/{dstKey}";
+            if (IsS3AuthenticationErrorCode(xmlErrCode))
+            {
+                throw new RemoteAuthenticationException($"Amazon S3 CopyObject 認証エラー ({xmlDisplayErr}): {copyTarget}");
+            }
+            string structuredCopyReason = string.IsNullOrEmpty(xmlErrCode)
+                ? "Amazon S3 CopyObject 検証に失敗しました"
+                : $"Amazon S3 CopyObject 検証に失敗しました ({xmlErrCode})";
+            throw new RemotePathOperationIOException(
+                reason: structuredCopyReason,
+                remotePath: copyTarget,
+                httpStatusCode: (int)copyResp.StatusCode,
+                protocolErrorCode: xmlErrCode,
+                serverMessage: xmlServerMsg,
+                displayMessage: $"Amazon S3 CopyObject 検証に失敗しました ({xmlDisplayErr}): {copyTarget}");
         }
 
         var (dstExists, dstSize, _, dstETag) = await HeadObjectWithETagAsync(dstBucket, dstKey, ct);

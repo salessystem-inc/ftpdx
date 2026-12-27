@@ -1,3 +1,22 @@
+## [2.6.41] - 2026-12-27
+
+### S3 サーバー応答文の構造分離＆極小画面コンパクト切替・一覧選択詳細の完全同期（P2×3 解消）
+- **P2-01 S3 サーバー自由記述メッセージによるセキュリティ拒否誤判定の根絶 (`RemoteStorageClients.cs` / `TransferPerformanceEngine.cs`)**:
+  - `RemotePathOperationIOException` に構造化フィールド `HttpStatusCode`・`ProtocolErrorCode`・`ServerMessage` を追加し、ログ表示用 `Message` とエラー分類用情報を分離。
+  - `S3RemoteStorageClient.ThrowIfS3ErrorAsync()` および `CopyObject` 応答 XML 解析（`ParseCopyObjectResultXmlDetailed()` 新設）で、構造化エラーコード（`IsS3AuthenticationErrorCode()`）による認証失効判定を維持しつつ、自由記述 `<Message>` をセキュリティ拒否判定へ混入させないよう修正。
+  - `TransferPerformanceEngine.IsStructuredOrTransportSecurityRejection()` で `RemotePathOperationIOException` を構造化パス操作例外としてメッセージ文字列推定から除外（内部に `AuthenticationException` / `RemoteSecurityRejectionException` を内包する場合は従来どおり安全停止）。
+- **P2-02 極小画面・高 DPI 環境での復旧保留確認コンパクトタブ切替 (`ThemePalette.cs` / `MainForm.cs` / `DesktopDialogs.cs`)**:
+  - `RecoveryAndDetailLayoutHelper.ComputeRecoveryPaneLayout()` を追加し、通常画面では既存の 3 領域表示を維持しつつ、3 領域の実用最小高さ（保留 72 / 候補 72 / 詳細 54 × 倍率）を確保できない極小画面・高 DPI（1280×720@200%/250% 等）のみコンパクトな 3 サブタブ切替へ自動移行。
+  - Windows 版（`MainForm.cs`）では上部説明欄を上限高さ付きスクロール領域 `descHost` へ収め、同一コントロールインスタンスのまま通常↔コンパクト切替する `ApplyPendingRecoveryLayoutCore()` を実装して選択状態・復旧状態を完全維持。
+  - Avalonia 版（`DesktopDialogs.cs`）も `Opened` / `SizeChanged` / `ScalingChanged` で同一コントロールを無損失でコンパクトサブタブへ切替。
+- **P2-03 一覧選択状態と全文詳細表示の一元同期 (`ThemePalette.cs` / `DesktopDialogs.cs`)**:
+  - `RecoveryAndDetailLayoutHelper.ResolveDetailStripState()` / `ResolvePendingRecoveryDetail()` を追加し、転送プレビュー（最上位／ファイル）・復旧保留／復旧候補・保全履歴の 3 画面すべてで、選択解除・一覧再読み込み・復旧完了（空一覧）・タブ切替時に古い詳細を即座に消去・非表示化し、空いた領域を一覧へ返却。
+  - 保全履歴の再検証完了時は選択行を同一キーで再選択し、最新の検証ステータスを全文詳細欄へ即反映。
+- **回帰テスト強化（Core 958 → 960 件、Windows 固有 41 → 42 件）**:
+  - Core: 実ループバック S3 500 `InternalError` 自由記述 `<Message>`（空白含有 `host key` / `certificate validation` パス）＋CopyObject Error XML 構造分類テスト、およびコンパクト切替閾値・詳細同期テストを追加。
+  - Windows (`FTPDX.Tests`): 本番 `MainForm.ApplyPendingRecoveryLayoutCore` を長文説明＋5 操作ボタン＋実 Win32 HWND で直接実行し、日英両言語で通常（900×620@100%）↔コンパクト（600×340@200%）切替・選択状態保持・全 5 ボタンの親内収容／非重複を検証。
+- `FtpTransferEngine.cs` は変更なし（v2.6.34 とバイト単位で完全一致維持）。Auto-Recovery 3.0・Auto-Command 2.0・Auto-Pipeline・Auto-Turbo・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.40] - 2026-12-27
 
 ### 極小縦幅時の復旧ペイン高さ配分修正＆WinForms `TabControl` 実 HWND レイアウト検証修正（Core 958 件＋Windows 41 件全合格対応）

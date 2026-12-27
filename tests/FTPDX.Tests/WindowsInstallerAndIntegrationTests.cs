@@ -1377,4 +1377,157 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         Assert.False(lv.Bounds.IntersectsWith(lvCand.Bounds));
         Assert.False(lvCand.Bounds.IntersectsWith(txtDetail.Bounds));
     }
+
+    [Fact]
+    public void V2641_WinFormsProductionRecoveryLayoutCore_SwitchesBetweenNormalAndCompactWithLongDescriptionFiveButtonsAndPreservesSelectionAcrossDpiAndLanguages()
+    {
+        string prevLang = LocalizationManager.CurrentCode;
+        try
+        {
+            foreach (string lang in new[] { "ja", "en" })
+            {
+                LocalizationManager.SetLanguage(lang);
+
+                using var form = new System.Windows.Forms.Form
+                {
+                    FormBorderStyle = System.Windows.Forms.FormBorderStyle.Sizable,
+                    ClientSize = new System.Drawing.Size(900, 620),
+                    Padding = new System.Windows.Forms.Padding(12)
+                };
+                using var descHost = new System.Windows.Forms.Panel { Dock = System.Windows.Forms.DockStyle.Top, AutoScroll = true, Height = 54 };
+                using var lblDesc = new System.Windows.Forms.Label
+                {
+                    Location = new System.Drawing.Point(0, 0),
+                    AutoSize = true,
+                    Text = LocalizationManager.T("recovery.readonly_banner") + Environment.NewLine + LocalizationManager.T("recovery.simple_desc")
+                };
+                descHost.Controls.Add(lblDesc);
+
+                using var tabs = new System.Windows.Forms.TabControl { Dock = System.Windows.Forms.DockStyle.Fill };
+                using var tabPending = new System.Windows.Forms.TabPage(LocalizationManager.T("recovery.tab_pending", 2)) { Padding = new System.Windows.Forms.Padding(4) };
+                using var lv = new System.Windows.Forms.ListView { Dock = System.Windows.Forms.DockStyle.Fill, View = System.Windows.Forms.View.Details, HideSelection = false };
+                lv.Columns.Add("Path", 200);
+                var item0 = new System.Windows.Forms.ListViewItem("/httpdocs/index.php");
+                var item1 = new System.Windows.Forms.ListViewItem("/httpdocs/config.php");
+                lv.Items.Add(item0);
+                lv.Items.Add(item1);
+                item1.Selected = true;
+
+                using var lblCand = new System.Windows.Forms.Label { Dock = System.Windows.Forms.DockStyle.Bottom, AutoSize = true, Text = LocalizationManager.T("recovery.cand_header") };
+                using var lvCand = new System.Windows.Forms.ListView { Dock = System.Windows.Forms.DockStyle.Bottom, Height = 145, View = System.Windows.Forms.View.Details };
+                using var txtDetail = new System.Windows.Forms.TextBox { Dock = System.Windows.Forms.DockStyle.Bottom, Multiline = true, ReadOnly = true, Height = 82, Text = "Detail info" };
+
+                using var compactSubTabs = new System.Windows.Forms.TabControl { Dock = System.Windows.Forms.DockStyle.Fill };
+                using var compactEntriesTab = new System.Windows.Forms.TabPage("Entries");
+                using var compactCandTab = new System.Windows.Forms.TabPage("Candidates");
+                using var compactDetailTab = new System.Windows.Forms.TabPage("Detail");
+                compactSubTabs.TabPages.Add(compactEntriesTab);
+                compactSubTabs.TabPages.Add(compactCandTab);
+                compactSubTabs.TabPages.Add(compactDetailTab);
+
+                using var btnBar = new System.Windows.Forms.FlowLayoutPanel
+                {
+                    Dock = System.Windows.Forms.DockStyle.Bottom,
+                    AutoSize = true,
+                    AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+                    FlowDirection = System.Windows.Forms.FlowDirection.LeftToRight,
+                    WrapContents = true,
+                    Padding = new System.Windows.Forms.Padding(0, 8, 0, 0)
+                };
+                string[] fiveBtnKeys =
+                {
+                    "recovery.btn_auto_recover_all",
+                    "recovery.btn_inspect_all",
+                    "recovery.btn_advanced_menu",
+                    "recovery.btn_copy_ai_diag",
+                    "common.close"
+                };
+                var actionBtns = new List<System.Windows.Forms.Button>();
+                foreach (string k in fiveBtnKeys)
+                {
+                    var b = new System.Windows.Forms.Button
+                    {
+                        Text = LocalizationManager.T(k),
+                        AutoSize = true,
+                        AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+                        Padding = new System.Windows.Forms.Padding(10, 4, 10, 4),
+                        Margin = new System.Windows.Forms.Padding(0, 2, 6, 2)
+                    };
+                    btnBar.Controls.Add(b);
+                    actionBtns.Add(b);
+                }
+
+                tabPending.Controls.Add(lv);
+                tabPending.Controls.Add(lblCand);
+                tabPending.Controls.Add(lvCand);
+                tabPending.Controls.Add(txtDetail);
+                tabs.TabPages.Add(tabPending);
+
+                form.Controls.Add(tabs);
+                form.Controls.Add(btnBar);
+                form.Controls.Add(descHost);
+
+                _ = form.Handle;
+                _ = tabs.Handle;
+                tabs.SelectedTab = tabPending;
+                _ = tabPending.Handle;
+                form.PerformLayout();
+
+                // (1) Normal Full-HD @ 100% (900x620) -> stays in normal 3-pane mode!
+                bool isCompact = MainForm.ApplyPendingRecoveryLayoutCore(
+                    form, descHost, lblDesc, tabPending, lv, lblCand, lvCand, txtDetail,
+                    compactSubTabs, compactEntriesTab, compactCandTab, compactDetailTab,
+                    btnBar, currentlyCompact: false, dpi: 96f);
+                Assert.False(isCompact, $"[{lang}] Expected normal 3-pane mode on 900x620@100%");
+                Assert.True(lv.Height >= 100 && lvCand.Height >= 100 && txtDetail.Height >= 60);
+                Assert.True(btnBar.Bottom <= form.ClientSize.Height);
+
+                // (2) Compact 1280x720 @ 200% equivalent (600x340, 192 DPI) -> switches to compact tabbed mode!
+                form.ClientSize = new System.Drawing.Size(600, 340);
+                form.PerformLayout();
+                isCompact = MainForm.ApplyPendingRecoveryLayoutCore(
+                    form, descHost, lblDesc, tabPending, lv, lblCand, lvCand, txtDetail,
+                    compactSubTabs, compactEntriesTab, compactCandTab, compactDetailTab,
+                    btnBar, currentlyCompact: isCompact, dpi: 192f);
+                Assert.True(isCompact, $"[{lang}] Expected compact tabbed mode at 600x340@200% DPI");
+                Assert.Same(compactEntriesTab, lv.Parent);
+                Assert.Same(compactCandTab, lvCand.Parent);
+                Assert.Same(compactDetailTab, txtDetail.Parent);
+                Assert.True(lv.Items.Count == 2 && lv.Items[1].Selected, $"[{lang}] Selection must be preserved across normal->compact switch");
+                Assert.True(descHost.Height <= 96, $"[{lang}] Description host must remain bounded, got {descHost.Height}");
+                Assert.True(btnBar.Bottom <= form.ClientSize.Height, $"[{lang}] All 5 buttons footer must stay inside form height");
+
+                // Every one of the 5 action buttons must fit inside btnBar bounds and not overlap!
+                btnBar.PerformLayout();
+                for (int i = 0; i < actionBtns.Count; i++)
+                {
+                    var bi = actionBtns[i];
+                    Assert.True(bi.Left >= 0 && bi.Right <= btnBar.ClientSize.Width,
+                        $"[{lang}] Action button '{bi.Text}' horizontal bounds [{bi.Left}..{bi.Right}] exceed btnBar width {btnBar.ClientSize.Width}");
+                    for (int j = i + 1; j < actionBtns.Count; j++)
+                    {
+                        Assert.False(bi.Bounds.IntersectsWith(actionBtns[j].Bounds),
+                            $"[{lang}] Action buttons '{bi.Text}' and '{actionBtns[j].Text}' overlap");
+                    }
+                }
+
+                // (3) Resize back to spacious 900x620 @ 100% -> restores normal 3-pane mode AND preserves selection!
+                form.ClientSize = new System.Drawing.Size(900, 620);
+                form.PerformLayout();
+                isCompact = MainForm.ApplyPendingRecoveryLayoutCore(
+                    form, descHost, lblDesc, tabPending, lv, lblCand, lvCand, txtDetail,
+                    compactSubTabs, compactEntriesTab, compactCandTab, compactDetailTab,
+                    btnBar, currentlyCompact: isCompact, dpi: 96f);
+                Assert.False(isCompact, $"[{lang}] Expected normal 3-pane mode restored on 900x620@100%");
+                Assert.Same(tabPending, lv.Parent);
+                Assert.Same(tabPending, lvCand.Parent);
+                Assert.Same(tabPending, txtDetail.Parent);
+                Assert.True(lv.Items.Count == 2 && lv.Items[1].Selected, $"[{lang}] Selection must be preserved across compact->normal switch");
+            }
+        }
+        finally
+        {
+            LocalizationManager.SetLanguage(prevLang);
+        }
+    }
 }

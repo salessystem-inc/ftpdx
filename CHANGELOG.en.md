@@ -1,3 +1,20 @@
+## [2.6.41] - 2026-12-27
+
+### Structured S3 Server Message Separation, Compact Tabbed Recovery Mode & Unified Selection Detail Sync (P2×3)
+- **P2-01 Eliminate Security Rejection False Positives From S3 Freeform Server Error Messages (`RemoteStorageClients.cs` / `TransferPerformanceEngine.cs`)**:
+  - Added structured `HttpStatusCode`, `ProtocolErrorCode`, and `ServerMessage` fields to `RemotePathOperationIOException`, separating display messages from classification metadata.
+  - Added `S3RemoteStorageClient.IsS3AuthenticationErrorCode()` and `ParseCopyObjectResultXmlDetailed()` so both `ThrowIfS3ErrorAsync()` and `CopyObject` Error XML classify S3 auth codes structurally while keeping freeform `<Message>` text out of security-rejection heuristics.
+  - Excluded `RemotePathOperationIOException` from freeform keyword matching in `TransferPerformanceEngine.IsStructuredOrTransportSecurityRejection()` (while still traversing `InnerException` for wrapped `AuthenticationException` / `RemoteSecurityRejectionException`).
+- **P2-02 Automatic Compact Tabbed Mode for Recovery Dialog on Tiny / High-DPI Viewports (`ThemePalette.cs` / `MainForm.cs` / `DesktopDialogs.cs`)**:
+  - Added `RecoveryAndDetailLayoutHelper.ComputeRecoveryPaneLayout()`: keeps the existing 3-pane layout on spacious viewports and switches to a 3-subtab compact layout only when practical minimum heights (72/72/54 × scale) cannot fit (e.g., 1280×720@200%/250%).
+  - Wrapped WinForms `ShowPendingRecoveryDialog` description in a bounded scrollable `descHost` and added lossless `ApplyPendingRecoveryLayoutCore()` reparenting the same controls across normal ↔ compact switches; mirrored in Avalonia `DesktopDialogs.cs`.
+- **P2-03 Synchronize Full-Path Detail Strips Across Selection Clear, Reload, Tab Switch & Verification (`ThemePalette.cs` / `DesktopDialogs.cs`)**:
+  - Added `ResolveDetailStripState()` / `ResolvePendingRecoveryDetail()` and unified detail syncing across Transfer Preview, Pending Recovery/Candidates, and Retained Preservation History so stale details immediately clear and collapse on deselection, empty reload, recovery completion, or tab switch, and refresh in-place after retained history re-verification.
+- **Strengthened Regression Tests (958 -> 960 Core Tests, 41 -> 42 Windows Tests)**:
+  - Core: real loopback S3 500 `InternalError` XML with whitespace host-key/cert-validation `<Message>` vs 403 `ExpiredToken`, CopyObject Error XML parsing, compact layout threshold, and detail sync state tests.
+  - Windows (`FTPDX.Tests`): real-HWND test calling production `MainForm.ApplyPendingRecoveryLayoutCore` with real long description and all 5 action buttons across JA/EN normal (900×620@100%) ↔ compact (600×340@200%) transitions.
+- `FtpTransferEngine.cs` remains byte-identical to v2.6.34; Auto-Recovery 3.0, Auto-Command 2.0, Auto-Pipeline, Auto-Turbo, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.40] - 2026-12-27
 
 ### Fix Tiny-Viewport Recovery Pane Height Clamping & WinForms `TabControl` Real-HWND Layout Test (958 Core + 41 Windows Tests)
