@@ -25955,6 +25955,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     long directPublishedSz = directCopyVerifiedSize;
                     bool directPostVerifyTimedOut = false;
+                    Exception? directPostVerifyEx = null;
                     if (directPublishedSz < 0 && ops.VerifyPublishedMainSizeAsync != null)
                     {
                         ops.OnStageChanged?.Invoke(TransferStageKind.PostPublishVerify);
@@ -25981,14 +25982,16 @@ public class FtpTransferEngine : IAsyncDisposable
                             log($"[公開後確認中断] {cancelNote}");
                             throw new NonRetryableTransferException(SafeUploadOutcome.CommitStateUnknown, cancelNote);
                         }
-                        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                        catch (OperationCanceledException pvOce) when (!ct.IsCancellationRequested)
                         {
                             directPostVerifyTimedOut = true;
+                            directPostVerifyEx = pvOce;
                             directPublishedSz = -1;
                         }
                         catch (Exception pvEx) when (!IsSessionFatalAuthOrSecurityException(pvEx))
                         {
                             directPostVerifyTimedOut = true;
+                            directPostVerifyEx = pvEx;
                             directPublishedSz = -1;
                         }
                     }
@@ -25998,7 +26001,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         DateTime deferUntil = DateTime.UtcNow.AddSeconds(2);
                         journal.LastUnknownCause = UnknownCauseKind.ReadWriteTimeout;
                         journal.NextReverifyAfterUtc = deferUntil.ToString("O");
-                        journal.Note = $"公開切替完了後のサイズ確認が上限時間 ({ops.PostPublishVerifyStageTimeout?.TotalSeconds ?? 6.0:0.0}s) を超過したため、他ファイル転送を継続しつつ確認待ちキューへ移行しました: {remotePath}";
+                        journal.Note = $"公開切替完了後のサイズ確認が上限時間 ({ops.PostPublishVerifyStageTimeout?.TotalSeconds ?? 6.0:0.0}s) を超過または失敗したため、他ファイル転送を継続しつつ確認待ちキューへ移行しました: {remotePath}";
                         UploadRecoveryJournal.UpsertStrict(journal);
                         autoRecovery3Diag?.RecordPostPublishVerifyDeferred();
                         autoRecovery3Diag?.RecordTransientStop("PostPublishVerifyTimeout");
@@ -26006,6 +26009,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         throw new NonRetryableTransferException(
                             SafeUploadOutcome.CommitStateUnknown,
                             journal.Note,
+                            inner: directPostVerifyEx,
                             isTransientDeferredRecoverable: true,
                             deferReverifyUntilUtc: deferUntil,
                             requiresClientReset: true);
@@ -26085,7 +26089,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         string msg = $"直接切替は実行されましたが、公開後のファイルサイズ／種別を確認できませんでした (状態コード={directPublishedSz}): {remotePath}";
                         UploadRecoveryJournal.TransitionToManualReview(journal, ManualReviewReasonCode.TransientUnknown, msg, msg);
                         UploadRecoveryJournal.UpsertStrict(journal);
-                        throw new NonRetryableTransferException(SafeUploadOutcome.CommitStateUnknown, msg);
+                        throw new NonRetryableTransferException(SafeUploadOutcome.CommitStateUnknown, msg, inner: directPostVerifyEx);
                     }
                 }
 
@@ -26793,6 +26797,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     long publishedSize = stagedCopyVerifiedSize;
                     bool twoStagePostVerifyTimedOut = false;
+                    Exception? twoStagePostVerifyEx = null;
                     if (publishedSize < 0 && ops.VerifyPublishedMainSizeAsync != null)
                     {
                         ops.OnStageChanged?.Invoke(TransferStageKind.PostPublishVerify);
@@ -26821,14 +26826,16 @@ public class FtpTransferEngine : IAsyncDisposable
                             log($"[公開後確認中断] {cancelNote}");
                             throw new NonRetryableTransferException(SafeUploadOutcome.CommitStateUnknown, cancelNote);
                         }
-                        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                        catch (OperationCanceledException pvOce) when (!ct.IsCancellationRequested)
                         {
                             twoStagePostVerifyTimedOut = true;
+                            twoStagePostVerifyEx = pvOce;
                             publishedSize = -1;
                         }
                         catch (Exception pvEx) when (!IsSessionFatalAuthOrSecurityException(pvEx))
                         {
                             twoStagePostVerifyTimedOut = true;
+                            twoStagePostVerifyEx = pvEx;
                             publishedSize = -1;
                         }
                     }
@@ -26853,6 +26860,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             throw new NonRetryableTransferException(
                                 SafeUploadOutcome.CommitStateUnknown,
                                 defMsg,
+                                inner: twoStagePostVerifyEx,
                                 isTransientDeferredRecoverable: true,
                                 deferReverifyUntilUtc: deferUntil,
                                 requiresClientReset: twoStagePostVerifyTimedOut);
@@ -26863,7 +26871,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         UploadRecoveryJournal.TransitionToManualReview(journal, ManualReviewReasonCode.TransientUnknown, msg, msg);
                         UploadRecoveryJournal.UpsertStrict(journal);
                         log($"[公開後検証保留] {msg}");
-                        throw new NonRetryableTransferException(SafeUploadOutcome.CommitStateUnknown, msg);
+                        throw new NonRetryableTransferException(SafeUploadOutcome.CommitStateUnknown, msg, inner: twoStagePostVerifyEx);
                     }
                     else if (publishedSize >= 0 && publishedSize != expectedLocalSize)
                     {

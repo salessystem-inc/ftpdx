@@ -1,3 +1,10 @@
+## [2.7.4] - 2026-12-28
+
+### Preserve `InnerException` on `PostPublishVerify` Failures (969 Core Tests Full Pass)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Preserved the underlying `IOException` / `OperationCanceledException` thrown by `VerifyPublishedMainSizeAsync` as `NonRetryableTransferException.InnerException` across both DirectSwap and TwoStage `PostPublishVerify` paths (improving failure diagnostics and passing `ExecuteSafeUploadCoreAsync_RecordsSubPhaseDurationsAndOutcomesOnExceptionAndCancellation`).
+- All v2.7.0–v2.7.3 transfer speedups, 5-second watchdog heartbeats, stage-timeout socket quarantine, deferred reverify queue, Auto-Turbo 1-worker recovery, GUI fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.7.3] - 2026-12-28
 
 ### Add Missing `using System.Diagnostics;` in `AutoRecovery3Tests.cs` (Resolve CS0103 Across All 3 OSes)

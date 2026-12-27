@@ -1,3 +1,10 @@
+## [2.7.4] - 2026-12-28
+
+### `PostPublishVerify` 例外捕捉時の `InnerException` 保持修正（Core 969 件全合格対応）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - 直接切替・2 段階切替双方の `PostPublishVerify` において、`VerifyPublishedMainSizeAsync` が送出した元の例外（`IOException`・`OperationCanceledException` 等）を `NonRetryableTransferException.InnerException` へ確実に引き継ぐよう修正（原因例外の診断性を改善するとともに `ExecuteSafeUploadCoreAsync_RecordsSubPhaseDurationsAndOutcomesOnExceptionAndCancellation` の `InnerException` 検証へ適合）。
+- v2.7.0〜v2.7.3 の高速化・5 秒ハートビート・工程上限タイムアウト・ソケット隔離・遅延再検証キュー投入・Auto-Turbo 1 並列縮退復帰・GUI 手動復元引数順序＆失敗キャッシュ無効化および Schema 13・マニフェスト Schema 3 は維持。
+
 ## [2.7.3] - 2026-12-28
 
 ### `AutoRecovery3Tests.cs` の `using System.Diagnostics;` 補完（CS0103 解消・全 3 OS ビルド対応）
