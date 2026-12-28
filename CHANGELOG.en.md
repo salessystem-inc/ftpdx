@@ -1,3 +1,13 @@
+## [2.7.21] - 2026-12-28
+
+### Fix Test Build Errors (CS7036 ×2) & Cross-Platform I/O Test in `Schema13UpgradeCompatibilityTests.cs`
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - Fixed `new UploadOverwritePolicy { AlwaysOverwrite = true }` -> `new UploadOverwritePolicy(alwaysOverwrite: true)` at lines 293 and 313 (resolving CS7036 ×2).
+  - Updated `SharedLockIoError_IsClassifiedAsIoOrPermissionError_NotCorrupt` to use `FileShare.None` on Windows and a deterministic directory-at-path open failure on macOS/Linux.
+- **`src/FTPDX.Core/UploadRecoveryJournal.cs`**:
+  - Tagged `PathExistsOrThrowIfInaccessible` exceptions with `JournalLoadFailureKind.IoOrPermissionError`.
+- All v2.7.20 Schema 14 upgrade, lossless Schema 13 + WAL migration, and preflight fixes (1,005 Core tests, 47 Windows tests, 2 Linux Secret Service tests) remain intact.
+
 ## [2.7.20] - 2026-12-28
 
 ### Fix Real-Device Full Upload Failure (Legacy Schema 13 Compatibility Defect & Shared Journal Error Amplification)

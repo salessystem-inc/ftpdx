@@ -223,11 +223,25 @@ public sealed class Schema13UpgradeCompatibilityTests
         using var scope = new JournalScope();
         WriteSchema13(new List<LegacySchema13Entry277> { LegacyEntry() });
 
-        using var exclusiveLock = new FileStream(UploadRecoveryJournal.JournalPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-        var preflight = UploadRecoveryJournal.PreflightCheckAndMigrateStrict();
-        Assert.False(preflight.IsHealthy);
-        Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, preflight.FailureKind);
-        Assert.Empty(Directory.GetFiles(scope.DirectoryPath, "*.corrupt.*"));
+        if (OperatingSystem.IsWindows())
+        {
+            using var exclusiveLock = new FileStream(UploadRecoveryJournal.JournalPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            var preflight = UploadRecoveryJournal.PreflightCheckAndMigrateStrict();
+            Assert.False(preflight.IsHealthy);
+            Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, preflight.FailureKind);
+            Assert.Empty(Directory.GetFiles(scope.DirectoryPath, "*.corrupt.*"));
+        }
+        else
+        {
+            // On Unix (macOS/Linux), FileShare.None does not enforce mandatory read-locking across fds in-process;
+            // replacing JournalPath with a directory triggers a deterministic IOException/UnauthorizedAccessException on open.
+            File.Delete(UploadRecoveryJournal.JournalPath);
+            Directory.CreateDirectory(UploadRecoveryJournal.JournalPath);
+            var preflight = UploadRecoveryJournal.PreflightCheckAndMigrateStrict();
+            Assert.False(preflight.IsHealthy);
+            Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, preflight.FailureKind);
+            Assert.Empty(Directory.GetFiles(scope.DirectoryPath, "*.corrupt.*"));
+        }
     }
 
     // T10: Crash after primary Gen=42 & GenSidecar=42 written BEFORE old Gen=41 WAL deleted ->
@@ -290,7 +304,7 @@ public sealed class Schema13UpgradeCompatibilityTests
             // (1) Upload batch while journal is corrupt -> BlockedByJournal=true, HeldCount=20, Failed=0, MLST/STOR=0!
             var blocked = await engine.UploadPathsAsync(
                 targets, "/site", maxConcurrency: 4,
-                new UploadOverwritePolicy { AlwaysOverwrite = true },
+                new UploadOverwritePolicy(alwaysOverwrite: true),
                 logs.Add, (_, _, _, _, _) => { }, cts.Token);
 
             Assert.True(blocked.BlockedByJournal);
@@ -310,7 +324,7 @@ public sealed class Schema13UpgradeCompatibilityTests
 
             var resumed = await engine.UploadPathsAsync(
                 targets, "/site", maxConcurrency: 4,
-                new UploadOverwritePolicy { AlwaysOverwrite = true },
+                new UploadOverwritePolicy(alwaysOverwrite: true),
                 logs.Add, (_, _, _, _, _) => { }, cts.Token);
 
             Assert.False(resumed.BlockedByJournal);

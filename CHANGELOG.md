@@ -1,3 +1,13 @@
+## [2.7.21] - 2026-12-28
+
+### `Schema13UpgradeCompatibilityTests.cs` ビルドエラー修正（CS7036 ×2 解消・3 OS I/O テスト整合）
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - L293・L313 の `new UploadOverwritePolicy { AlwaysOverwrite = true }` を必須コンストラクタ引数付きの `new UploadOverwritePolicy(alwaysOverwrite: true)` へ修正（CS7036 ×2 解消）。
+  - `SharedLockIoError_IsClassifiedAsIoOrPermissionError_NotCorrupt` を Windows では `FileShare.None` 共有違反、macOS / Linux では同パスディレクトリによる決定的な I/O 読取失敗で検証するよう 3 OS 安定化。
+- **`src/FTPDX.Core/UploadRecoveryJournal.cs`**:
+  - `PathExistsOrThrowIfInaccessible` の例外送出にも `journalFailureKind: JournalLoadFailureKind.IoOrPermissionError` を付与。
+- v2.7.20 の Schema 14 昇格・旧 Schema 13（2 形式）＋WAL 無損失自動移行・転送前プリフライト検証（Core 1,005 件・Windows 47 件・Linux Secret Service 2 件）はすべて維持。
+
 ## [2.7.20] - 2026-12-28
 
 ### 実機全件アップロード失敗（旧 Schema 13 互換性欠陥＆共通障害増幅）の根本修正

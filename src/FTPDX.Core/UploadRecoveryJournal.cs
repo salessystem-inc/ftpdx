@@ -1396,7 +1396,8 @@ internal static class UploadRecoveryJournal
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
                 $"復旧ジャーナルの状態確認ができません（権限不足またはIOエラー）: {path} ({ex.Message})",
-                ex);
+                ex,
+                journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
         }
     }
 
