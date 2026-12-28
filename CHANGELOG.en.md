@@ -1,3 +1,12 @@
+## [2.7.32] - 2026-12-29
+
+### Harden Loopback FTP Test Server Against Concurrent Rename Races on macOS (3-OS Core 1,023 Full Pass)
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - Hardened `StartMinimalLoopbackFtpServer` to match `AutoCommand2Tests` (per-entry `try/catch` on `MLST`/`SIZE`/`MDTM`/`MLSD`/`LIST` against concurrent `.ftpdxtmp` renames across 4 parallel workers, `MDTM` handler, `LIST` flag stripping, explicit data stream disposal, `leaveOpen: true`, and 120s server timeout), preventing mid-command control-socket drops that caused a 30s stall (`19/20`) on macOS.
+- **`src/FTPDX.Core/TransferPerformanceEngine.cs`**:
+  - Removed duplicate `Volatile.Read(ref journalFatalFlag) == 0` check at line 2231.
+- Journal Schema 14, Manifest Schema 3, and all v2.7.28 F1–F5 fixes and 1,023 Core tests remain intact.
+
 ## [2.7.31] - 2026-12-29
 
 ### Fix `totalJobCount` in `V2728_F1` Test Fixture (1,023 Core Tests Full Pass, Production Code Unchanged)

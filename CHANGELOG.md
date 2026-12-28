@@ -1,3 +1,12 @@
+## [2.7.32] - 2026-12-29
+
+### macOS 並列ループバック FTP テストサーバーの競合耐性強化（全 3 OS Core 1,023 件安定合格対応）
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `StartMinimalLoopbackFtpServer` において、4 並列アップロード中の `MLST`・`SIZE`・`MLSD`/`LIST` で他ワーカーの一時ファイルリネーム（`.ftpdxtmp` → 本番名）と重なった際に未捕捉の `FileNotFoundException` で制御接続が途中切断され 30 秒タイムアウト（`Completed=19/20`）を起こしていた競合を修正（`AutoCommand2Tests` と同等の個別 `try/catch` 保護、`MDTM` 応答実装、`LIST` 引数オプション除去、データストリーム明示解放、`leaveOpen: true`、120 秒サーバー上限へ統一）。
+- **`src/FTPDX.Core/TransferPerformanceEngine.cs`**:
+  - L2231 の重複していた `Volatile.Read(ref journalFatalFlag) == 0` 条件式を整理。
+- Schema 14・保全マニフェスト Schema 3・v2.7.28 の F1〜F5 全修正および全テスト（Core 1,023 件・Windows 47 件・Linux Secret Service 2 件）はすべて維持。
+
 ## [2.7.31] - 2026-12-29
 
 ### `V2728_F1` テストの `totalJobCount` 引数修正（Core 1,023 件全合格対応・本番コード非変更）

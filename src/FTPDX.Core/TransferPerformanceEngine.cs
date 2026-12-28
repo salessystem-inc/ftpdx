@@ -2228,7 +2228,7 @@ public sealed class AutoTurboConcurrencyController
                                       tryReturnHealthyClientOnCleanExitAsync != null &&
                                       !ct.IsCancellationRequested &&
                                       Volatile.Read(ref authFailedFlag) == 0 &&
-                                      Volatile.Read(ref securityRejectedFlag) == 0 && Volatile.Read(ref journalFatalFlag) == 0 && Volatile.Read(ref journalFatalFlag) == 0;
+                                      Volatile.Read(ref securityRejectedFlag) == 0 && Volatile.Read(ref journalFatalFlag) == 0;
                 if (canReturnClean)
                 {
                     await clientSlot.TryReleaseForReuseOrDisposeAsync(tryReturnHealthyClientOnCleanExitAsync, CancellationToken.None);

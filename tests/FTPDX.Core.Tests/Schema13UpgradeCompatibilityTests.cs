@@ -1532,11 +1532,11 @@ public sealed class Schema13UpgradeCompatibilityTests
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
 
         string ResolveLocal(string rem)
         {
-            string rel = rem.Replace('\\', '/').TrimStart('/');
+            string rel = (rem ?? "/").Replace('\\', '/').TrimStart('/');
             return string.IsNullOrEmpty(rel) ? serverRoot : Path.Combine(serverRoot, rel.Replace('/', Path.DirectorySeparatorChar));
         }
 
@@ -1549,29 +1549,29 @@ public sealed class Schema13UpgradeCompatibilityTests
                     var tcp = await listener.AcceptTcpClientAsync(cts.Token);
                     _ = Task.Run(async () =>
                     {
-                        using (tcp)
-                        using (var ns = tcp.GetStream())
-                        using (var reader = new StreamReader(ns, Encoding.UTF8))
-                        using (var writer = new StreamWriter(ns, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\r\n" })
+                        TcpListener? dataL = null;
+                        string? rnfr = null;
+                        string cwd = "/";
+                        string ResolveRel(string a)
                         {
-                            await writer.WriteLineAsync("220 FTPDX Schema13 Test Server");
-                            string cwd = "/";
-                            TcpListener? dataL = null;
-                            string? rnfr = null;
-                            string ResolveRel(string a)
+                            string t = (a ?? "").Trim();
+                            if (string.IsNullOrWhiteSpace(t)) return cwd;
+                            return t.StartsWith("/") ? t : (cwd == "/" ? "/" + t : cwd.TrimEnd('/') + "/" + t);
+                        }
+                        try
+                        {
+                            using (tcp)
+                            using (var ns = tcp.GetStream())
+                            using (var reader = new StreamReader(ns, Encoding.UTF8, false, 4096, leaveOpen: true))
+                            using (var writer = new StreamWriter(ns, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true, NewLine = "\r\n" })
                             {
-                                if (string.IsNullOrWhiteSpace(a)) return cwd;
-                                string t = a.Trim();
-                                return t.StartsWith("/") ? t : (cwd.TrimEnd('/') + "/" + t);
-                            }
-                            try
-                            {
+                                await writer.WriteLineAsync("220 FTPDX Schema13 Test Server");
                                 while (!cts.IsCancellationRequested)
                                 {
                                     string? line = await reader.ReadLineAsync(cts.Token);
                                     if (line == null) break;
                                     int sp = line.IndexOf(' ');
-                                    string cmd = (sp < 0 ? line : line[..sp]).ToUpperInvariant();
+                                    string cmd = (sp < 0 ? line : line[..sp]).Trim().ToUpperInvariant();
                                     string arg = sp < 0 ? "" : line[(sp + 1)..];
                                     onCmd?.Invoke(cmd, arg);
                                     switch (cmd)
@@ -1579,7 +1579,15 @@ public sealed class Schema13UpgradeCompatibilityTests
                                         case "USER": await writer.WriteLineAsync("331 Ok"); break;
                                         case "PASS": await writer.WriteLineAsync("230 Logged in"); break;
                                         case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
-                                        case "FEAT": await writer.WriteLineAsync("211-Features:\r\n UTF8\r\n SIZE\r\n MDTM\r\n MLST type*;size*;modify*;\r\n MLSD\r\n211 End"); break;
+                                        case "FEAT":
+                                            await writer.WriteLineAsync("211-Features:");
+                                            await writer.WriteLineAsync(" UTF8");
+                                            await writer.WriteLineAsync(" SIZE");
+                                            await writer.WriteLineAsync(" MDTM");
+                                            await writer.WriteLineAsync(" MLST type*;size*;modify*;");
+                                            await writer.WriteLineAsync(" MLSD");
+                                            await writer.WriteLineAsync("211 End");
+                                            break;
                                         case "OPTS": await writer.WriteLineAsync("200 Ok"); break;
                                         case "TYPE": await writer.WriteLineAsync("200 Ok"); break;
                                         case "NOOP": await writer.WriteLineAsync("200 Ok"); break;
@@ -1611,7 +1619,22 @@ public sealed class Schema13UpgradeCompatibilityTests
                                         case "SIZE":
                                         {
                                             string lp = ResolveLocal(ResolveRel(arg));
-                                            if (File.Exists(lp)) await writer.WriteLineAsync($"213 {new FileInfo(lp).Length}");
+                                            long? sz = null;
+                                            try { if (File.Exists(lp)) sz = new FileInfo(lp).Length; }
+                                            catch (IOException) { }
+                                            catch (UnauthorizedAccessException) { }
+                                            if (sz.HasValue) await writer.WriteLineAsync($"213 {sz.Value}");
+                                            else await writer.WriteLineAsync("550 No such file");
+                                            break;
+                                        }
+                                        case "MDTM":
+                                        {
+                                            string lp = ResolveLocal(ResolveRel(arg));
+                                            DateTime? mt = null;
+                                            try { if (File.Exists(lp)) mt = File.GetLastWriteTimeUtc(lp); }
+                                            catch (IOException) { }
+                                            catch (UnauthorizedAccessException) { }
+                                            if (mt.HasValue) await writer.WriteLineAsync($"213 {mt.Value:yyyyMMddHHmmss}");
                                             else await writer.WriteLineAsync("550 No such file");
                                             break;
                                         }
@@ -1619,32 +1642,88 @@ public sealed class Schema13UpgradeCompatibilityTests
                                         {
                                             string p = ResolveRel(arg);
                                             string lp = ResolveLocal(p);
-                                            if (File.Exists(lp))
+                                            long? fSz = null;
+                                            DateTime fMod = DateTime.UtcNow;
+                                            try
                                             {
-                                                var fi = new FileInfo(lp);
-                                                await writer.WriteLineAsync($"250-Listing\r\n type=file;size={fi.Length};modify={fi.LastWriteTimeUtc:yyyyMMddHHmmss}; {p}\r\n250 End");
+                                                if (File.Exists(lp))
+                                                {
+                                                    var fi = new FileInfo(lp);
+                                                    fSz = fi.Length;
+                                                    fMod = fi.LastWriteTimeUtc;
+                                                }
+                                            }
+                                            catch (IOException) { fSz = null; }
+                                            catch (UnauthorizedAccessException) { fSz = null; }
+
+                                            if (fSz.HasValue)
+                                            {
+                                                await writer.WriteLineAsync($"250-Listing {p}");
+                                                await writer.WriteLineAsync($" type=file;size={fSz.Value};modify={fMod:yyyyMMddHHmmss}; {p}");
+                                                await writer.WriteLineAsync("250 End");
                                             }
                                             else if (Directory.Exists(lp))
-                                                await writer.WriteLineAsync($"250-Listing\r\n type=dir; {p}\r\n250 End");
+                                            {
+                                                DateTime dMod = DateTime.UtcNow;
+                                                try { dMod = Directory.GetLastWriteTimeUtc(lp); } catch { }
+                                                await writer.WriteLineAsync($"250-Listing {p}");
+                                                await writer.WriteLineAsync($" type=dir;modify={dMod:yyyyMMddHHmmss}; {p}");
+                                                await writer.WriteLineAsync("250 End");
+                                            }
                                             else
+                                            {
                                                 await writer.WriteLineAsync("550 No such file or directory");
+                                            }
                                             break;
                                         }
                                         case "MLSD":
                                         case "LIST":
                                         {
-                                            string lp = ResolveLocal(ResolveRel(arg));
+                                            string rawTarget = arg.Trim();
+                                            while (rawTarget.StartsWith("-", StringComparison.Ordinal))
+                                            {
+                                                int nsp = rawTarget.IndexOf(' ');
+                                                rawTarget = nsp > 0 ? rawTarget[(nsp + 1)..].TrimStart() : "";
+                                            }
+                                            string lp = ResolveLocal(ResolveRel(rawTarget));
+                                            if (!Directory.Exists(lp) && !File.Exists(lp))
+                                            {
+                                                await writer.WriteLineAsync("550 Not found");
+                                                break;
+                                            }
                                             await writer.WriteLineAsync("150 Ok");
                                             try
                                             {
-                                                using var dCli = await dataL!.AcceptTcpClientAsync(cts.Token);
-                                                using var dw = new StreamWriter(dCli.GetStream(), new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\r\n" };
-                                                if (Directory.Exists(lp))
+                                                using (var dCli = await dataL!.AcceptTcpClientAsync(cts.Token))
+                                                using (var dNs = dCli.GetStream())
+                                                using (var dw = new StreamWriter(dNs, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\r\n" })
                                                 {
-                                                    foreach (var f in Directory.GetFiles(lp))
+                                                    if (Directory.Exists(lp))
                                                     {
-                                                        var fi = new FileInfo(f);
-                                                        await dw.WriteLineAsync($"type=file;size={fi.Length};modify={fi.LastWriteTimeUtc:yyyyMMddHHmmss}; {fi.Name}");
+                                                        foreach (string d in Directory.GetDirectories(lp))
+                                                        {
+                                                            try
+                                                            {
+                                                                var di = new DirectoryInfo(d);
+                                                                if (cmd == "MLSD") await dw.WriteLineAsync($"type=dir;modify={di.LastWriteTimeUtc:yyyyMMddHHmmss}; {di.Name}");
+                                                                else await dw.WriteLineAsync($"drwxr-xr-x 1 user group 0 Dec 28 00:00 {di.Name}");
+                                                            }
+                                                            catch (IOException) { }
+                                                            catch (UnauthorizedAccessException) { }
+                                                        }
+                                                        foreach (string f in Directory.GetFiles(lp))
+                                                        {
+                                                            try
+                                                            {
+                                                                var fi = new FileInfo(f);
+                                                                long len = fi.Length;
+                                                                DateTime mod = fi.LastWriteTimeUtc;
+                                                                if (cmd == "MLSD") await dw.WriteLineAsync($"type=file;size={len};modify={mod:yyyyMMddHHmmss}; {fi.Name}");
+                                                                else await dw.WriteLineAsync($"-rw-r--r-- 1 user group {len} Dec 28 00:00 {fi.Name}");
+                                                            }
+                                                            catch (IOException) { }
+                                                            catch (UnauthorizedAccessException) { }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1657,14 +1736,19 @@ public sealed class Schema13UpgradeCompatibilityTests
                                             string lp = ResolveLocal(ResolveRel(arg));
                                             if (!File.Exists(lp)) { await writer.WriteLineAsync("550 Not found"); break; }
                                             await writer.WriteLineAsync("150 Ok");
+                                            bool retrOk = true;
                                             try
                                             {
-                                                using var dCli = await dataL!.AcceptTcpClientAsync(cts.Token);
-                                                using var fs = new FileStream(lp, FileMode.Open, FileAccess.Read, FileShare.Read);
-                                                await fs.CopyToAsync(dCli.GetStream(), cts.Token);
+                                                using (var dCli = await dataL!.AcceptTcpClientAsync(cts.Token))
+                                                using (var dNs = dCli.GetStream())
+                                                using (var fs = new FileStream(lp, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                                                {
+                                                    await fs.CopyToAsync(dNs, cts.Token);
+                                                }
                                             }
+                                            catch (IOException) { retrOk = false; }
                                             finally { try { dataL?.Stop(); dataL = null; } catch { } }
-                                            await writer.WriteLineAsync("226 Complete");
+                                            await writer.WriteLineAsync(retrOk ? "226 Complete" : "451 Read failed");
                                             break;
                                         }
                                         case "STOR":
@@ -1674,9 +1758,12 @@ public sealed class Schema13UpgradeCompatibilityTests
                                             await writer.WriteLineAsync("150 Ok");
                                             try
                                             {
-                                                using var dCli = await dataL!.AcceptTcpClientAsync(cts.Token);
-                                                using var fs = new FileStream(lp, FileMode.Create, FileAccess.Write, FileShare.None);
-                                                await dCli.GetStream().CopyToAsync(fs, cts.Token);
+                                                using (var dCli = await dataL!.AcceptTcpClientAsync(cts.Token))
+                                                using (var dNs = dCli.GetStream())
+                                                using (var fs = new FileStream(lp, FileMode.Create, FileAccess.Write, FileShare.None))
+                                                {
+                                                    await dNs.CopyToAsync(fs, cts.Token);
+                                                }
                                             }
                                             finally { try { dataL?.Stop(); dataL = null; } catch { } }
                                             await writer.WriteLineAsync("226 Complete");
@@ -1688,8 +1775,16 @@ public sealed class Schema13UpgradeCompatibilityTests
                                             string dst = ResolveLocal(ResolveRel(arg));
                                             if (rnfr != null && File.Exists(ResolveLocal(rnfr)))
                                             {
-                                                File.Move(ResolveLocal(rnfr), dst, overwrite: true);
-                                                await writer.WriteLineAsync("250 Renamed");
+                                                try
+                                                {
+                                                    Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+                                                    File.Move(ResolveLocal(rnfr), dst, overwrite: true);
+                                                    await writer.WriteLineAsync("250 Renamed");
+                                                }
+                                                catch (IOException ex)
+                                                {
+                                                    await writer.WriteLineAsync($"550 Rename failed: {ex.Message}");
+                                                }
                                             }
                                             else await writer.WriteLineAsync("550 Failed");
                                             rnfr = null;
@@ -1698,8 +1793,15 @@ public sealed class Schema13UpgradeCompatibilityTests
                                         case "DELE":
                                         {
                                             string lp = ResolveLocal(ResolveRel(arg));
-                                            if (File.Exists(lp)) { File.Delete(lp); await writer.WriteLineAsync("250 Deleted"); }
-                                            else await writer.WriteLineAsync("550 Not found");
+                                            try
+                                            {
+                                                if (File.Exists(lp)) { File.Delete(lp); await writer.WriteLineAsync("250 Deleted"); }
+                                                else await writer.WriteLineAsync("550 Not found");
+                                            }
+                                            catch (IOException ex)
+                                            {
+                                                await writer.WriteLineAsync($"550 Delete failed: {ex.Message}");
+                                            }
                                             break;
                                         }
                                         case "QUIT": await writer.WriteLineAsync("221 Bye"); return;
@@ -1707,9 +1809,9 @@ public sealed class Schema13UpgradeCompatibilityTests
                                     }
                                 }
                             }
-                            catch { }
-                            finally { try { dataL?.Stop(); } catch { } }
                         }
+                        catch { }
+                        finally { try { dataL?.Stop(); } catch { } }
                     }, CancellationToken.None);
                 }
             }
