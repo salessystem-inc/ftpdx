@@ -1,3 +1,13 @@
+## [2.7.13] - 2026-12-28
+
+### Fix 2 Build Errors (CS0019) & 2 Nullable Warnings (CS8602) in `FtpTransferEngine.cs`
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Fixed `TryRecoverBlockingEntryForReuploadAsync` pre-/post-swap PC backup re-acquisition (L12860 / L12900) to handle `LocalBackupRecoveryResult` from `recOps.TryRecoverLocalBackupFromOldAsync` (`TransientNetworkError`/`TransientIoError` -> `TransientDeferred`, `MatchedOriginal` + intact check -> proceed, otherwise `ManualReviewRequired`), resolving both CS0019 errors.
+  - Added `existingClient != null` guards in `TryRollbackStagedOldFileAsync` (L28299) and `TryDeleteTempRemoteWithReconnectAsync` (L28339), resolving both CS8602 warnings and preventing null dereference when called with a quarantined `null` client.
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Expanded `V2712_R3_*` case (3) to verify both missing backup destination (`ManualReviewRequired`) and valid-destination backup re-acquisition from `.bak` via `RETR` (`PublishedAndVerified` + restored local backup SHA-256 + `.bak` retained with zero `DELE`).
+- All v2.7.12 R1–R7 fixes (985 Core tests, 47 Windows tests, TRX artifact upload, Journal Schema 13, Manifest Schema 3) remain intact.
+
 ## [2.7.12] - 2026-12-28
 
 ### Resolve All 7 Issues From v2.7.11 Deep Review (R1–R4 P1×4, R5–R7 P2×3) & Expand Integration Tests

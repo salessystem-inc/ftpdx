@@ -12857,12 +12857,21 @@ public class FtpTransferEngine : IAsyncDisposable
 
                             if (claimed.LocalBackupRequirement == LocalBackupRequirement.Required && !recOps.VerifyLocalBackupIntact(claimed))
                             {
-                                bool reacquiredPre = recOps.TryRecoverLocalBackupFromOldAsync != null &&
-                                                     !string.IsNullOrWhiteSpace(claimed.OldRemotePath) &&
-                                                     await recOps.TryRecoverLocalBackupFromOldAsync(claimed, reuploadBudgetCts.Token).ConfigureAwait(false);
-                                if (!reacquiredPre || !recOps.VerifyLocalBackupIntact(claimed))
+                                LocalBackupRecoveryResult bkPreRes = new(LocalBackupRecoveryStatus.Failed);
+                                if (recOps.TryRecoverLocalBackupFromOldAsync != null && !string.IsNullOrWhiteSpace(claimed.OldRemotePath))
                                 {
-                                    string bkPreMsg = $"TEMP 再開切替前に必須 PC バックアップの不整合を確認し再取得できなかったため切替を中止しました: {remotePath}";
+                                    bkPreRes = await recOps.TryRecoverLocalBackupFromOldAsync(claimed, reuploadBudgetCts.Token).ConfigureAwait(false);
+                                }
+                                if (bkPreRes.Status is LocalBackupRecoveryStatus.TransientNetworkError or LocalBackupRecoveryStatus.TransientIoError)
+                                {
+                                    DateTime nextDueBk = DateTime.UtcNow.AddSeconds(2);
+                                    claimed.NextReverifyAfterUtc = nextDueBk.ToString("O");
+                                    UploadRecoveryJournal.UpsertStrict(claimed);
+                                    return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.TransientDeferred, nextDueBk, $"TEMP再開切替前の PC バックアップ再取得が一時障害({bkPreRes.Status})のため再待機"), null);
+                                }
+                                if (!(bkPreRes.Status == LocalBackupRecoveryStatus.MatchedOriginal && recOps.VerifyLocalBackupIntact(claimed)))
+                                {
+                                    string bkPreMsg = $"TEMP 再開切替前に必須 PC バックアップの不整合を確認し再取得できなかったため切替を中止しました ({bkPreRes.Status}): {remotePath}";
                                     UploadRecoveryJournal.TransitionToManualReview(claimed, ManualReviewReasonCode.LocalBackupVerificationFailed, bkPreMsg, bkPreMsg);
                                     UploadRecoveryJournal.UpsertStrict(claimed);
                                     return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.ManualReviewRequired, Detail: bkPreMsg), null);
@@ -12897,12 +12906,21 @@ public class FtpTransferEngine : IAsyncDisposable
                                 {
                                     if (claimed.LocalBackupRequirement == LocalBackupRequirement.Required && !recOps.VerifyLocalBackupIntact(claimed))
                                     {
-                                        bool reacquiredPost = recOps.TryRecoverLocalBackupFromOldAsync != null &&
-                                                              !string.IsNullOrWhiteSpace(claimed.OldRemotePath) &&
-                                                              await recOps.TryRecoverLocalBackupFromOldAsync(claimed, reuploadBudgetCts.Token).ConfigureAwait(false);
-                                        if (!reacquiredPost || !recOps.VerifyLocalBackupIntact(claimed))
+                                        LocalBackupRecoveryResult bkPostRes = new(LocalBackupRecoveryStatus.Failed);
+                                        if (recOps.TryRecoverLocalBackupFromOldAsync != null && !string.IsNullOrWhiteSpace(claimed.OldRemotePath))
                                         {
-                                            string bkPostMsg = $"公開切替後に必須 PC バックアップの不整合を検知し再取得できなかったため、旧版 ({claimed.OldRemotePath}) とジャーナルを保護しました: {remotePath}";
+                                            bkPostRes = await recOps.TryRecoverLocalBackupFromOldAsync(claimed, reuploadBudgetCts.Token).ConfigureAwait(false);
+                                        }
+                                        if (bkPostRes.Status is LocalBackupRecoveryStatus.TransientNetworkError or LocalBackupRecoveryStatus.TransientIoError)
+                                        {
+                                            DateTime nextDueBkPost = DateTime.UtcNow.AddSeconds(2);
+                                            claimed.NextReverifyAfterUtc = nextDueBkPost.ToString("O");
+                                            UploadRecoveryJournal.UpsertStrict(claimed);
+                                            return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.TransientDeferred, nextDueBkPost, $"公開切替後の PC バックアップ再取得が一時障害({bkPostRes.Status})のため再待機"), null);
+                                        }
+                                        if (!(bkPostRes.Status == LocalBackupRecoveryStatus.MatchedOriginal && recOps.VerifyLocalBackupIntact(claimed)))
+                                        {
+                                            string bkPostMsg = $"公開切替後に必須 PC バックアップの不整合を検知し再取得できなかったため、旧版 ({claimed.OldRemotePath}) とジャーナルを保護しました ({bkPostRes.Status}): {remotePath}";
                                             UploadRecoveryJournal.TransitionToManualReview(claimed, ManualReviewReasonCode.LocalBackupVerificationFailed, bkPostMsg, bkPostMsg);
                                             UploadRecoveryJournal.UpsertStrict(claimed);
                                             log($"[旧版保護] {bkPostMsg}");
@@ -28296,7 +28314,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 remotePath,
                 expectedOriginalSize);
 
-        if (existingClient.IsConnected)
+        if (existingClient != null && existingClient.IsConnected)
         {
             try
             {
@@ -28336,7 +28354,7 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpEncryptionMode? lockedEnc,
         string tempRemote)
     {
-        if (existingClient.IsConnected)
+        if (existingClient != null && existingClient.IsConnected)
         {
             try
             {

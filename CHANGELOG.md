@@ -1,3 +1,13 @@
+## [2.7.13] - 2026-12-28
+
+### `FtpTransferEngine.cs` ビルドエラー 2 件（CS0019）＆ Null 警告 2 件（CS8602）解消
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - `TryRecoverBlockingEntryForReuploadAsync` の TEMP 再開前後バックアップ再取得（L12860 / L12900）で、`LocalBackupRecoveryResult` を返す `recOps.TryRecoverLocalBackupFromOldAsync(...)` を `bool` 評価していた箇所を通常復旧と同一の構造化判定（`TransientNetworkError` / `TransientIoError` は `TransientDeferred`、`MatchedOriginal` かつ整合確認通過時のみ継続、それ以外は `ManualReviewRequired`）へ修正（CS0019 ×2 解消）。
+  - `TryRollbackStagedOldFileAsync`（L28299）および `TryDeleteTempRemoteWithReconnectAsync`（L28339）に `existingClient != null && existingClient.IsConnected` ガードを追加（CS8602 ×2 解消・隔離済み接続への `null` 渡し時の安全性を確保）。
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V2712_R3_*` の Case (3) を「保存先欠落で再取得不能時は `ManualReviewRequired` 保護 (3a)」および「有効保存先で欠損時はサーバー `.bak` から `RETR` 再取得＋SHA-256 検証で復元完了＆`.bak` 保持 (3b)」の両面検証へ拡充。
+- v2.7.12 の R1〜R7 全修正（Core 985 件・Windows 47 件・TRX アーティファクト保存・Schema 13・保全マニフェスト Schema 3）はすべて維持。
+
 ## [2.7.12] - 2026-12-28
 
 ### v2.7.11 徹底レビュー全 7 件（R1〜R4 P1×4・R5〜R7 P2×3）修正＆受入結合テスト拡充
