@@ -1,3 +1,19 @@
+## [2.7.20] - 2026-12-28
+
+### 実機全件アップロード失敗（旧 Schema 13 互換性欠陥＆共通障害増幅）の根本修正
+- **Schema 14 昇格と出荷済み Schema 13（2 形式）＋未反映 WAL の無損失自動移行 (`src/FTPDX.Core/UploadRecoveryJournal.cs`)**:
+  - v2.7.7 以前（47 プロパティ・`OriginJobId` なし）および v2.7.8〜v2.7.19（48 プロパティ・`OriginJobId` あり）の Schema 13 固定 DTO（`UploadJournalEntryV13Pre278` / `UploadJournalEntryV13WithOriginJobId`）と対応 WAL レコードを追加。
+  - `UploadJournalDocument.CurrentSchemaVersion` を `14` へ昇格し、`WrittenByAppVersion` を永続記録。旧形式の非空主ファイル・空主ファイル＋旧 `U` WAL・エントリなし `D` WAL のいずれも実際の保存形式で SHA-256 検証・再生して Schema 14 へ自動移行（旧データにない `OriginJobId` は `""` のまま維持し現在ジョブ ID を補完しない）。
+  - 移行前に `migration_backups/` へ `json`/`wal`/`gen`/`bak` 一式を保全し、保存順序を「主ファイル原子保存 (`Flush(true)`) → 世代サイドカー原子更新 (`Flush(true)`) → 旧 WAL 削除」へ是正して移行途中の強制終了にも対応。
+- **構造化障害分類と正確な退避コピー (`src/FTPDX.Core/UploadRecoveryJournal.cs`)**:
+  - `JournalLoadFailureKind`（`UnsupportedFutureSchema` / `JsonSyntaxError` / `IntegrityHashMismatch` / `InvalidSchemaStructureOrEnum` / `GenerationMismatch` / `MissingPrimaryWithHistoryTrace` / `WalParseError` / `WalIntegrityMismatch` / `IoOrPermissionError`）を新設。
+  - 未対応将来スキーマおよび権限・共有違反・I/O 障害を「破損・改ざん」と誤表示せず `.corrupt` コピーも作成しないよう修正。退避コピーは一意名＋成功確認＋同一ファイル重複コピー抑止付きに変更。
+- **転送開始前の共通プリフライト検証と 774 件失敗増幅の解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `UploadRecoveryJournal.PreflightCheckAndMigrateStrict()` を `ConnectAsync`・`UploadPathsAsync`（事前 `MLST` スキャン・バックアップ前）・`ExecuteJobsAsync` へ接続。
+  - 正常な旧形式履歴は AppData 削除不要で自動移行し、そのまま実アップロードを完走。回復不能な共通障害時は 774 件を個別失敗へ増幅せず、単一の共通状態（`TransferResult.BlockedByJournal = true`・`HeldCount`・`Failed = 0`・`CanceledItems` へ未実行保持）で安全停止し、修復後は失敗キャッシュを残さず即再開可能。
+- **回帰・受入テスト拡充（Core 995 → 1,005 件）**:
+  - `tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs` を新設（旧 Schema 13 非空移行、空主ファイル＋旧 `U` WAL、OriginJobId 付き Schema 13、`D` WAL、改ざん拒否、未対応将来スキーマ保護、共有違反 I/O 分類、WAL 削除前クラッシュ復帰、破損ジャーナルでのバッチ一括保留＆修復後 20 ファイル実 FTP アップロード完走）。
+
 ## [2.7.19] - 2026-12-28
 
 ### v2.7.18 徹底レビュー全 5 件（N1〜N5 P2×5）完全修正＆結合テスト拡充

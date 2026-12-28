@@ -1,3 +1,19 @@
+## [2.7.20] - 2026-12-28
+
+### Fix Real-Device Full Upload Failure (Legacy Schema 13 Compatibility Defect & Shared Journal Error Amplification)
+- **Upgrade to Schema 14 with Lossless Auto-Migration for Both Shipped Schema 13 Layouts + WAL (`src/FTPDX.Core/UploadRecoveryJournal.cs`)**:
+  - Added frozen DTOs and WAL records for both pre-v2.7.8 Schema 13 (47 properties, without `OriginJobId`: `UploadJournalEntryV13Pre278`) and v2.7.8–v2.7.19 Schema 13 (48 properties, with `OriginJobId`: `UploadJournalEntryV13WithOriginJobId`).
+  - Advanced `UploadJournalDocument.CurrentSchemaVersion` to `14` with `WrittenByAppVersion` persistence; verifies primary & pending WAL (`U` / `D`) against each layout's authentic serialization before migrating to Schema 14 without inventing `OriginJobId` on pre-v2.7.8 records.
+  - Preserves pre-migration bundles under `migration_backups/` and enforces crash-safe write ordering (flushed primary -> flushed generation sidecar -> old WAL deletion).
+- **Structured Journal Diagnostics & Verified Diagnostic Copies (`src/FTPDX.Core/UploadRecoveryJournal.cs`)**:
+  - Added `JournalLoadFailureKind` distinguishing `UnsupportedFutureSchema`, `JsonSyntaxError`, `IntegrityHashMismatch`, `InvalidSchemaStructureOrEnum`, `GenerationMismatch`, `MissingPrimaryWithHistoryTrace`, `WalParseError`, `WalIntegrityMismatch`, and `IoOrPermissionError`.
+  - Stopped misclassifying I/O/permission errors and future schemas as corruption, verified diagnostic `.corrupt` copy success before reporting backup paths, and deduplicated repeated copies of unchanged corrupt files.
+- **Batch-Level Journal Preflight & Elimination of 774-File Failure Amplification (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - Wired `UploadRecoveryJournal.PreflightCheckAndMigrateStrict()` into `ConnectAsync`, `UploadPathsAsync` (before remote `MLST` pre-scan and backup), and `ExecuteJobsAsync`.
+  - Valid legacy journals auto-migrate in place and proceed directly to upload; unreadable shared journals stop once with `TransferResult.BlockedByJournal = true`, `HeldCount = N`, `Failed = 0`, and all unsent jobs retained in `CanceledItems` for immediate resume after repair.
+- **New Upgrade & E2E Compatibility Suite (995 -> 1,005 Core Tests)**:
+  - Added `tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs` (10 tests covering both Schema 13 layouts, empty primary + legacy `U` WAL, `D` WAL, invalid checksum, future schema, sharing-violation I/O error, crash before WAL delete, and real loopback FTP upload batch block + repair + full upload completion).
+
 ## [2.7.19] - 2026-12-28
 
 ### Resolve All 5 Issues From v2.7.18 Deep Review (N1–N5 P2×5) & Expand Integration Tests
