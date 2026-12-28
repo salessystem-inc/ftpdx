@@ -657,6 +657,8 @@ public sealed class Schema13UpgradeCompatibilityTests
         // (1) Auto-Turbo window exclusion
         double fakeSec = 0.0;
         var mon = new TransferPerformanceMonitor("Ftp", "Upload", true, false, 100, 8, () => TimeSpan.FromSeconds(fakeSec));
+        // Initialize atomic performance window baseline at t=0.0s (first call initializes and returns false)
+        Assert.False(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(2), 8, forceResetOnly: true, out _));
         mon.RecordJobStarted(1024);
         mon.RecordRecoveryPreservationOverhead();
         mon.RecordFileCompleted(1024);

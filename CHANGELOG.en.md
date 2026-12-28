@@ -1,3 +1,10 @@
+## [2.7.25] - 2026-12-28
+
+### Fix Atomic Window Baseline Initialization in `V2723_Perf` Test (1,011 Core Tests Full Pass, Production Code Unchanged)
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - Initialized the atomic performance window baseline (`forceResetOnly: true`) at `t=0` before recording recovery-preservation overhead in `V2723_Perf_RecoveryPreservationExcludesWindow_AndUnrelatedRiskyEntryStillUsesWalFastAppend`.
+- Production code (`src/`, `MainForm.cs`), Journal Schema 14, and Manifest Schema 3 remain unchanged from v2.7.24.
+
 ## [2.7.24] - 2026-12-28
 
 ### Fix 2 Build Errors (CS1061 ×2) in `FtpTransferEngine.cs` and `Schema13UpgradeCompatibilityTests.cs`

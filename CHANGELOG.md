@@ -1,3 +1,10 @@
+## [2.7.25] - 2026-12-28
+
+### `V2723_Perf` テストのウィンドウ基準初期化修正（Core 1,011 件全合格対応・本番コード非変更）
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `V2723_Perf_RecoveryPreservationExcludesWindow_AndUnrelatedRiskyEntryStillUsesWalFastAppend`（L666）において、`TryConsumeAtomicPerformanceWindow` の初回呼び出し仕様（基準ウィンドウの初期化のため `false` を返す）に合わせて、計測前に `forceResetOnly: true` で基準ウィンドウを初期化するよう修正。
+- 本番コード（`src/`・`MainForm.cs`）・Schema 14・保全マニフェスト Schema 3 は v2.7.24 から非変更。
+
 ## [2.7.24] - 2026-12-28
 
 ### `FtpTransferEngine.cs`・`Schema13UpgradeCompatibilityTests.cs` ビルドエラー（CS1061 ×2）解消
