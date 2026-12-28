@@ -1,3 +1,21 @@
+## [2.7.28] - 2026-12-28
+
+### v2.7.27 徹底レビュー全 5 件（F1〜F5 P2×5）完全修正＆回帰テスト拡充
+- **F1 (P2) 共通停止を接続前待機・内部送信許可ゲートまで伝達 (`TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - 初期 stagger・接続前スロットル・接続処理へ専用 `dispatchCt` を配線し、接続完了直後の再確認を追加。
+  - `ExecuteJobsAsync` に `dispatchStopCts` を新設して `TryAcquireTransferDispatchGateAsync` の各待機前後で `journalFatalFlag` を確認・即時起床させ、共通停止後に未変更ジョブが新規転送を開始する経路を遮断（実行中リモート変更の整合継続用トークンとは分離）。
+- **F2 (P2) 未送信保留・送信後結果要確認・公開後確認待ちの厳密分離 (`FtpTransferEngine.cs` / `MainForm.cs` / `MainWindow.cs` / `lang/*.json`)**:
+  - 単調段階追跡 `UploadJobRemoteStage`（`NotStarted` / `TransmissionStarted` / `PublishedPendingVerify` / `Completed`）を導入（0 バイトファイル含む `UploadStor` 開始通知を追加）。
+  - `CollectUnfinishedJobsWithSafetyFlagsDetailed`・`TransferResult`（`PostTransmissionUncertainCount` / `PublishedPendingVerifyCount`）・両 GUI（`msg.transfer_journal_uncertain_suffix`）で、公開切替済み／送信開始済み項目が「未送信保留」へ混入しないよう分離表示。
+- **F3 (P2) `ReleaseClaimStrict` 単独障害の構造化通知＆自プロセス claim 遅延修復 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - `PendingClaimReleaseRepairIds` と `RepairPendingClaimReleasesStrict()` を導入し、ロック／I/O 障害で解除失敗した自プロセス終了済み claim を保存回復後に自動修復。
+  - `SafeUploadRemoteOps.OnPostCommitJournalFault` により公開完了済みファイルの `Completed` は維持したまま共通停止と `JournalFailureKind` を伝播。
+- **F4 (P2) Upload / Download 両バッチスコープのローカル所有数と外部ロック確定を分離 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - ローカルスコープ所有数（`_localActiveBatchScopeCount` / `_localActiveBatchCommitScopeCount`）と外部ロック確定未了フラグ（`_pendingBatchFinalization` / `_pendingBatchCommitFinalization`）を分離。`End` のロック失敗で深度が 1 に残留して次回以降の通常終了確定が動かなくなるリークを根絶。
+- **F5 (P2) ダウンロード所有管理記録の開始・終了失敗を最終結果＆両 GUI へ反映 (`FtpTransferEngine.cs` / `MainForm.cs` / `MainWindow.cs` / `lang/*.json`)**:
+  - `dlOwnershipBatchScope` の `Begin`／`Dispose` 失敗を握り潰さず `TransferResult`（`DownloadOwnershipFinalizationFailed` / `DownloadOwnershipFinalizationError`）へ統合し、ダウンロード本体完了件数を維持したまま両 GUI へ専用警告（`msg.transfer_download_ownership_warning`）を表示。
+- **回帰・結合テスト拡充（Core 1,017 → 1,023 件）**: `Schema13UpgradeCompatibilityTests.cs` に F1〜F5（Upload・Download 両バッチスコープ復旧＆実ループバック FTP ダウンロード `wal_flush`/`sidecar_write` 障害注入含む）の 6 テストを追加。
+
 ## [2.7.27] - 2026-12-28
 
 ### `UploadRecoveryJournal.ExecuteWithLock` 例外ラッピング範囲修正（`AutoRecovery2Tests` 1 件復旧）＋ `CS8602` 警告 5 件解消

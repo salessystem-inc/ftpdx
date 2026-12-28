@@ -1053,6 +1053,441 @@ public sealed class Schema13UpgradeCompatibilityTests
         Assert.False(win4.HasRetryOrRollbackInWindow);
     }
 
+
+    // =========================================================================
+    // v2.7.28 F1 (T01): Worker 2 blocked in pre-connect global throttle wait
+    // MUST wake up immediately when Worker 1 triggers IsJournalFatal (WITHOUT
+    // canceling user ct!) and MUST issue ZERO new connectWorkerAsync calls!
+    // =========================================================================
+    [Fact]
+    public async Task V2728_F1_PreConnectThrottleWait_WakesImmediatelyOnJournalFatal_ZeroSecondConnect()
+    {
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        await ch.Writer.WriteAsync(0);
+        await ch.Writer.WriteAsync(1);
+        ch.Writer.Complete();
+
+        var worker1BlockedInThrottle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int throttleCallCount = 0;
+        int connectCalls = 0;
+
+        var poolTask = AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 2,
+            fixedMaxWorkers: 2,
+            controller: null,
+            waitIfGloballyThrottledAsync: async tok =>
+            {
+                int idx = Interlocked.Increment(ref throttleCallCount);
+                if (idx == 2)
+                {
+                    // Worker 2 blocks indefinitely in pre-connect throttle wait until dispatchCt cancels it!
+                    worker1BlockedInThrottle.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, tok);
+                }
+            },
+            connectWorkerAsync: (_, _, _) =>
+            {
+                Interlocked.Increment(ref connectCalls);
+                return Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object()));
+            },
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: async (_, slot, _, _) =>
+            {
+                await worker1BlockedInThrottle.Task;
+                return new WorkerJobResult<object>(slot.Current, false, false,
+                    IsJournalFatal: true,
+                    JournalFatalMessage: "Simulated F1 journal fatal",
+                    JournalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
+            },
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None);
+
+        var finished = await Task.WhenAny(poolTask, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(poolTask, finished);
+        var summary = await poolTask;
+        Assert.True(summary.JournalFatal);
+        Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, summary.JournalFailureKind);
+        // Only Worker 1 connected; Worker 2 woke from pre-connect throttle without ever calling connectWorkerAsync!
+        Assert.Equal(1, Volatile.Read(ref connectCalls));
+    }
+
+    // =========================================================================
+    // v2.7.28 F2 (T04-T05): CollectUnfinishedJobsWithSafetyFlagsDetailed MUST
+    // separate unsent held (including pre-hashed ExpectedSourceIdentity!),
+    // post-transmission uncertain (including 0-byte STOR started & partial proof),
+    // and published-pending-verify (RNTO succeeded, post-verify deferred)!
+    // =========================================================================
+    [Fact]
+    public void V2728_F2_CollectUnfinishedJobsDetailed_SeparatesUnsentHeld_PostSendUncertain_AndPublishedPendingVerify()
+    {
+        var connInfo = new FtpConnectionInfo("127.0.0.1", 21, "u", "p", EncryptionOption.PlainFtp);
+        string siteKey = FtpTransferEngine.BuildSiteKey(connInfo);
+        string dummySha = new string('a', 64);
+
+        var jobs = new List<TransferJob>
+        {
+            // 0: Normal unsent
+            new("/site/unsent.txt", "C:\\tmp\\unsent.txt", 100, IsUpload: true),
+            // 1: Unsent with pre-existing ExpectedSourceIdentity (MUST still be unsent held, NOT post-send!)
+            new("/site/unsent_prehash.txt", "C:\\tmp\\unsent_prehash.txt", 100, IsUpload: true,
+                ExpectedSourceIdentity: new UploadSourceFileIdentity(100, 1, 1, dummySha)),
+            // 2: 0-byte file whose STOR started (TransmissionStarted -> post-send uncertain, NOT unsent!)
+            new("/site/zero_started.txt", "C:\\tmp\\zero_started.txt", 0, IsUpload: true),
+            // 3: Partial upload with proof state (PartialTransmittedUnproven -> post-send uncertain!)
+            new("/site/partial.txt", "C:\\tmp\\partial.txt", 500, IsUpload: true),
+            // 4: Published via RNTO, waiting for PostPublishVerify (PublishedPendingVerify -> NOT unsent!)
+            new("/site/published_defer.txt", "C:\\tmp\\published_defer.txt", 300, IsUpload: true),
+        };
+        var states = new Dictionary<int, JobLifecycleState>
+        {
+            [0] = JobLifecycleState.Pending,
+            [1] = JobLifecycleState.Pending,
+            [2] = JobLifecycleState.Pending,
+            [3] = JobLifecycleState.Pending,
+            [4] = JobLifecycleState.Pending,
+        };
+        var remoteStages = new[]
+        {
+            (int)UploadJobRemoteStage.NotStarted,
+            (int)UploadJobRemoteStage.NotStarted,
+            (int)UploadJobRemoteStage.TransmissionStarted,
+            (int)UploadJobRemoteStage.NotStarted, // proof state alone must also promote to post-send uncertain
+            (int)UploadJobRemoteStage.PublishedPendingVerify,
+        };
+        var partialState = new UploadJobSourceIdentityState();
+        partialState.RecordAttemptStreamOutcome(
+            new UploadedStreamSha256Record("C:\\tmp\\partial.txt", "", 120, IsComplete: false, HasAnyBytesRead: true),
+            "C:\\tmp\\partial.txt");
+        var sourceStates = new Dictionary<int, UploadJobSourceIdentityState>
+        {
+            [3] = partialState
+        };
+
+        var canceledItems = new List<FailedTransferItem>();
+        var failures = new System.Collections.Concurrent.ConcurrentBag<FailedTransferItem>();
+        int extraFailed = FtpTransferEngine.CollectUnfinishedJobsWithSafetyFlagsDetailed(
+            jobs, states, new bool[jobs.Count],
+            wasCanceled: false, authFailed: false, activeWorkersCount: 1,
+            siteKey, connInfo, "sess-f2", canceledItems, failures,
+            out int unsentHeld, out int postSendUncertain, out int pubPendingVerify,
+            uploadJobSourceStates: sourceStates,
+            blockedByJournal: true,
+            journalFailureKind: JournalLoadFailureKind.IoOrPermissionError,
+            jobRemoteStages: remoteStages);
+
+        Assert.Equal(0, extraFailed);
+        Assert.Empty(failures);
+        Assert.Equal(5, canceledItems.Count);
+        Assert.Equal(2, unsentHeld);
+        Assert.Equal(2, postSendUncertain);
+        Assert.Equal(1, pubPendingVerify);
+
+        Assert.Contains("未送信保留", canceledItems[0].ErrorMessage);
+        Assert.Contains("未送信保留", canceledItems[1].ErrorMessage);
+        Assert.Contains("送信開始後の結果要確認", canceledItems[2].ErrorMessage);
+        Assert.Contains("送信開始後の結果要確認", canceledItems[3].ErrorMessage);
+        Assert.Contains("公開切替済み・公開後確認待ち", canceledItems[4].ErrorMessage);
+        Assert.Equal(SafeUploadOutcome.CommitStateUnknown, canceledItems[4].NonRetryableOutcome);
+    }
+
+    // =========================================================================
+    // v2.7.28 F3 (T06 / T08): When ReleaseClaimStrict fails due to lock timeout
+    // AFTER a file was published & verified, OnPostCommitJournalFault MUST fire
+    // with IoOrPermissionError while keeping Completed, AND once lock recovers,
+    // RepairPendingClaimReleasesStrict() / PreflightCheckAndMigrateStrict()
+    // MUST clear OwnerInstanceId/OwnerProcessId on disk!
+    // =========================================================================
+    [Fact]
+    public async Task V2728_F3_ReleaseClaimOnlyFailure_PreservesCompleted_SignalsFault_AndRepairsClaimOnRecovery()
+    {
+        using var scope = new JournalScope();
+        string localFile = Path.Combine(scope.DirectoryPath, "f3_payload.txt");
+        File.WriteAllText(localFile, "F3_PAYLOAD_DATA", new UTF8Encoding(false));
+        long expectedLen = new FileInfo(localFile).Length;
+
+        var connInfo = new FtpConnectionInfo("127.0.0.1", 21, "u", "p", EncryptionOption.PlainFtp);
+        var prevLock = PlatformServices.CrossProcessLock;
+        JournalLoadFailureKind? observedFaultKind = null;
+        string? observedFaultMsg = null;
+
+        try
+        {
+            var ops = new FtpTransferEngine.SafeUploadRemoteOps
+            {
+                GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(10L),
+                UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+                VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(expectedLen),
+                RenameAsync = (_, _, _) => Task.CompletedTask,
+                VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((true, false)),
+                EnsureConnectedAsync = _ => Task.CompletedTask,
+                CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+                GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(10L),
+                ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+                DeleteOldAndVerifyGoneAsync = (_, _) =>
+                {
+                    // Return false so journal remains persisted as OldCleanupPending and finally MUST call ReleaseClaimStrict!
+                    // Right at this moment inject lock timeout for ReleaseClaimStrict!
+                    PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+                    return Task.FromResult(false);
+                },
+                TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+                IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+                TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true),
+                VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(expectedLen),
+                PreferTwoStageOverwriteStaging = true,
+                OnPostCommitJournalFault = (k, m) => { observedFaultKind = k; observedFaultMsg = m; }
+            };
+
+            var outcome = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                connInfo, "sess-f3", localFile, "/site/f3.txt", expectedLen,
+                ops, beforeCommitSwapAsync: null, _ => { }, CancellationToken.None);
+
+            // File was published & verified -> Completed MUST be preserved!
+            Assert.Equal(SafeUploadOutcome.Completed, outcome);
+            // ReleaseClaimStrict fault MUST be surfaced via OnPostCommitJournalFault (NOT swallowed silently)!
+            Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, observedFaultKind);
+            Assert.NotNull(observedFaultMsg);
+            Assert.True(UploadRecoveryJournal.PendingClaimReleaseRepairCount >= 1);
+
+            // Restore lock -> PreflightCheckAndMigrateStrict MUST automatically clear the finished claim owner on disk!
+            PlatformServices.CrossProcessLock = prevLock;
+            var preAfterRecover = UploadRecoveryJournal.PreflightCheckAndMigrateStrict();
+            Assert.True(preAfterRecover.IsHealthy);
+            Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
+
+            var remaining = Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(FtpTransferEngine.BuildResourceKey(connInfo)));
+            Assert.Equal("", remaining.OwnerInstanceId);
+            Assert.Equal(0, remaining.OwnerProcessId);
+        }
+        finally
+        {
+            PlatformServices.CrossProcessLock = prevLock;
+        }
+    }
+
+    // =========================================================================
+    // v2.7.28 F4-Upload (T09-T10): When EndBatchScopeStrict fails on lock timeout,
+    // local scope depth MUST still return to 0 (NOT leak as 1!), pending
+    // finalization flag stays true, and subsequent normal small batches in the
+    // SAME process MUST compact WAL normally without restart!
+    // =========================================================================
+    [Fact]
+    public void V2728_F4_UploadEndBatchScopeLockFailure_DoesNotLeakDepth_NextSmallBatchesCompactCleanly()
+    {
+        using var scope = new JournalScope();
+        var prevLock = PlatformServices.CrossProcessLock;
+        try
+        {
+            // (1) First batch writes WAL entry, then EndBatchScope fails with lock timeout!
+            var h1 = UploadRecoveryJournal.BeginBatchScope();
+            var e1 = new UploadJournalEntry
+            {
+                Id = "f4-u1", ResourceKey = Resource, SiteKey = $"{Resource}|0",
+                Host = "journal.test", Port = 21, User = "user", RemotePath = "/site/f4_1.txt",
+                State = UploadJournalState.TempUploadPending, ExpectedNewSize = 10
+            };
+            UploadRecoveryJournal.RegisterNewStrict(e1);
+            e1.State = UploadJournalState.TempUploaded;
+            UploadRecoveryJournal.UpsertStrict(e1);
+            Assert.True(File.Exists(UploadRecoveryJournal.WalPath));
+
+            PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+            var endEx = Assert.Throws<NonRetryableTransferException>(() => h1.Dispose());
+            Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, endEx.JournalFailureKind);
+            // Duplicate Dispose MUST be safe no-op and local depth MUST be 0 (NOT leaked at 1)!
+            h1.Dispose();
+            Assert.Equal(0, UploadRecoveryJournal.ActiveBatchScopeDepthForTest);
+            Assert.True(UploadRecoveryJournal.HasPendingBatchFinalizationForTest);
+
+            // (2) Restore lock -> run 2 normal small batches in SAME process -> BOTH MUST compact WAL & leave .wal deleted!
+            PlatformServices.CrossProcessLock = prevLock;
+            for (int b = 2; b <= 3; b++)
+            {
+                using (UploadRecoveryJournal.BeginBatchScope())
+                {
+                    var eb = new UploadJournalEntry
+                    {
+                        Id = $"f4-u{b}", ResourceKey = Resource, SiteKey = $"{Resource}|0",
+                        Host = "journal.test", Port = 21, User = "user", RemotePath = $"/site/f4_{b}.txt",
+                        State = UploadJournalState.TempUploadPending, ExpectedNewSize = 20
+                    };
+                    UploadRecoveryJournal.RegisterNewStrict(eb);
+                    eb.State = UploadJournalState.TempUploaded;
+                    UploadRecoveryJournal.UpsertStrict(eb);
+                }
+                Assert.Equal(0, UploadRecoveryJournal.ActiveBatchScopeDepthForTest);
+                Assert.False(UploadRecoveryJournal.HasPendingBatchFinalizationForTest);
+                Assert.False(File.Exists(UploadRecoveryJournal.WalPath));
+            }
+
+            var loaded = UploadRecoveryJournal.LoadForResourceStrict(Resource);
+            Assert.Equal(3, loaded.Count);
+        }
+        finally
+        {
+            PlatformServices.CrossProcessLock = prevLock;
+        }
+    }
+
+    // =========================================================================
+    // v2.7.28 F4-Download (T11): Same depth-leak prevention for DownloadPathOwnershipMap!
+    // =========================================================================
+    [Fact]
+    public void V2728_F4_DownloadEndBatchCommitScopeLockFailure_DoesNotLeakDepth_NextSmallBatchFlushesCleanly()
+    {
+        using var scope = new JournalScope();
+        string dlMapDir = Path.Combine(scope.DirectoryPath, "dl_map_f4");
+        string dlRoot = Path.Combine(scope.DirectoryPath, "dl_root_f4");
+        Directory.CreateDirectory(dlMapDir);
+        Directory.CreateDirectory(dlRoot);
+
+        string? prevMap = DownloadPathOwnershipMap.MapDirectoryOverride;
+        var prevLock = PlatformServices.CrossProcessLock;
+        try
+        {
+            DownloadPathOwnershipMap.MapDirectoryOverride = dlMapDir;
+            string resKey = "ftp://127.0.0.1:21|f4dl";
+
+            var h1 = DownloadPathOwnershipMap.BeginBatchCommitScope();
+            string tmp1 = Path.Combine(dlRoot, "f1.part");
+            string dst1 = Path.Combine(dlRoot, "f1.txt");
+            File.WriteAllText(tmp1, "DL_F4_1", new UTF8Encoding(false));
+            DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+                dlRoot, dst1, "/f1.txt", resKey, false,
+                (d, ow) => File.Move(tmp1, d, overwrite: ow),
+                candidateExistedBeforeDownload: false);
+            Assert.True(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+
+            PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+            Assert.Throws<TimeoutException>(() => h1.Dispose());
+            h1.Dispose(); // idempotent!
+            Assert.Equal(0, DownloadPathOwnershipMap.ActiveBatchCommitScopeDepthForTest);
+            Assert.True(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+
+            // Restore lock -> next normal small batch in SAME process MUST flush & clear pending!
+            PlatformServices.CrossProcessLock = prevLock;
+            using (DownloadPathOwnershipMap.BeginBatchCommitScope())
+            {
+                string tmp2 = Path.Combine(dlRoot, "f2.part");
+                string dst2 = Path.Combine(dlRoot, "f2.txt");
+                File.WriteAllText(tmp2, "DL_F4_2", new UTF8Encoding(false));
+                DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+                    dlRoot, dst2, "/f2.txt", resKey, false,
+                    (d, ow) => File.Move(tmp2, d, overwrite: ow),
+                    candidateExistedBeforeDownload: false);
+            }
+            Assert.Equal(0, DownloadPathOwnershipMap.ActiveBatchCommitScopeDepthForTest);
+            Assert.False(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+        }
+        finally
+        {
+            PlatformServices.CrossProcessLock = prevLock;
+            DownloadPathOwnershipMap.MapDirectoryOverride = prevMap;
+        }
+    }
+
+    // =========================================================================
+    // v2.7.28 F5 (T12-T13): Real loopback FTP DownloadFilteredAsync with
+    // BatchFlushFailureHookForTest("wal_flush") and ("sidecar_write") MUST
+    // preserve saved files & Completed count, surface DownloadOwnershipFinalizationFailed
+    // + error message, keep HasPendingUnflushedBatchWal == true, and recover via
+    // FlushPendingBatchCommitStrict() with ZERO extra RETR commands!
+    // =========================================================================
+    [Fact]
+    public async Task V2728_F5_DownloadFilteredAsync_FlushAndSidecarFailures_PreserveFilesAndSurfaceFinalizationFailure()
+    {
+        using var scope = new JournalScope();
+        string dlMapDir = Path.Combine(scope.DirectoryPath, "dl_map_f5");
+        string srvDir = Path.Combine(scope.DirectoryPath, "srv_f5");
+        string localDir1 = Path.Combine(scope.DirectoryPath, "local_f5_1");
+        string localDir2 = Path.Combine(scope.DirectoryPath, "local_f5_2");
+        Directory.CreateDirectory(dlMapDir);
+        Directory.CreateDirectory(Path.Combine(srvDir, "site"));
+        Directory.CreateDirectory(localDir1);
+        Directory.CreateDirectory(localDir2);
+
+        File.WriteAllText(Path.Combine(srvDir, "site", "a.txt"), "DOWNLOAD_A_CONTENT", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(srvDir, "site", "b.txt"), "DOWNLOAD_B_CONTENT", new UTF8Encoding(false));
+
+        int retrCount = 0;
+        var (listener, port, loop, cts) = StartMinimalLoopbackFtpServer(srvDir, (cmd, _) =>
+        {
+            if (cmd == "RETR") Interlocked.Increment(ref retrCount);
+        });
+
+        string? prevMap = DownloadPathOwnershipMap.MapDirectoryOverride;
+        try
+        {
+            DownloadPathOwnershipMap.MapDirectoryOverride = dlMapDir;
+            var connInfo = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            await using var engine = new FtpTransferEngine();
+            var logs = new List<string>();
+            await engine.ConnectAsync(connInfo, logs.Add, cts.Token);
+
+            var targets = new[]
+            {
+                new RemoteSelectionTarget("/site/a.txt", "a.txt", IsDirectory: false, Size: 18),
+                new RemoteSelectionTarget("/site/b.txt", "b.txt", IsDirectory: false, Size: 18),
+            };
+
+            // (1) Fail at "wal_flush"
+            DownloadPathOwnershipMap.BatchFlushFailureHookForTest = stage =>
+            {
+                if (stage == "wal_flush") throw new IOException("Simulated wal_flush failure");
+            };
+            var resWal = await engine.DownloadFilteredAsync(
+                targets, "", localDir1, maxConcurrency: 2, skipSameSize: false,
+                logs.Add, (_, _) => { }, (_, _, _, _, _) => { }, cts.Token);
+            DownloadPathOwnershipMap.BatchFlushFailureHookForTest = null;
+
+            Assert.Equal(2, resWal.Completed);
+            Assert.Equal(0, resWal.Failed);
+            Assert.True(resWal.DownloadOwnershipFinalizationFailed);
+            Assert.Contains("wal_flush", resWal.DownloadOwnershipFinalizationError ?? "");
+            Assert.Equal("DOWNLOAD_A_CONTENT", File.ReadAllText(Path.Combine(localDir1, "a.txt"), Encoding.UTF8));
+            Assert.Equal("DOWNLOAD_B_CONTENT", File.ReadAllText(Path.Combine(localDir1, "b.txt"), Encoding.UTF8));
+            Assert.True(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+
+            int retrBeforeResync = Volatile.Read(ref retrCount);
+            DownloadPathOwnershipMap.FlushPendingBatchCommitStrict();
+            Assert.False(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+            Assert.Equal(retrBeforeResync, Volatile.Read(ref retrCount));
+
+            // (2) Fail at "sidecar_write"
+            DownloadPathOwnershipMap.BatchFlushFailureHookForTest = stage =>
+            {
+                if (stage == "sidecar_write") throw new IOException("Simulated sidecar_write failure");
+            };
+            var resSidecar = await engine.DownloadFilteredAsync(
+                targets, "", localDir2, maxConcurrency: 2, skipSameSize: false,
+                logs.Add, (_, _) => { }, (_, _, _, _, _) => { }, cts.Token);
+            DownloadPathOwnershipMap.BatchFlushFailureHookForTest = null;
+
+            Assert.Equal(2, resSidecar.Completed);
+            Assert.Equal(0, resSidecar.Failed);
+            Assert.True(resSidecar.DownloadOwnershipFinalizationFailed);
+            Assert.Contains("sidecar_write", resSidecar.DownloadOwnershipFinalizationError ?? "");
+            Assert.Equal("DOWNLOAD_A_CONTENT", File.ReadAllText(Path.Combine(localDir2, "a.txt"), Encoding.UTF8));
+            Assert.True(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+
+            DownloadPathOwnershipMap.FlushPendingBatchCommitStrict();
+            Assert.False(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+
+            await engine.DisconnectAsync();
+        }
+        finally
+        {
+            DownloadPathOwnershipMap.BatchFlushFailureHookForTest = null;
+            DownloadPathOwnershipMap.MapDirectoryOverride = prevMap;
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(loop, Task.Delay(300)); } catch { }
+        }
+    }
+
     private static (TcpListener Listener, int Port, Task Loop, CancellationTokenSource Cts) StartMinimalLoopbackFtpServer(
         string serverRoot, Action<string, string>? onCmd = null)
     {
@@ -1177,6 +1612,21 @@ public sealed class Schema13UpgradeCompatibilityTests
                                             }
                                             finally { try { dataL?.Stop(); dataL = null; } catch { } }
                                             await writer.WriteLineAsync("226 Ok");
+                                            break;
+                                        }
+                                        case "RETR":
+                                        {
+                                            string lp = ResolveLocal(ResolveRel(arg));
+                                            if (!File.Exists(lp)) { await writer.WriteLineAsync("550 Not found"); break; }
+                                            await writer.WriteLineAsync("150 Ok");
+                                            try
+                                            {
+                                                using var dCli = await dataL!.AcceptTcpClientAsync(cts.Token);
+                                                using var fs = new FileStream(lp, FileMode.Open, FileAccess.Read, FileShare.Read);
+                                                await fs.CopyToAsync(dCli.GetStream(), cts.Token);
+                                            }
+                                            finally { try { dataL?.Stop(); dataL = null; } catch { } }
+                                            await writer.WriteLineAsync("226 Complete");
                                             break;
                                         }
                                         case "STOR":

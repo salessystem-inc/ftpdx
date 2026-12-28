@@ -1964,11 +1964,14 @@ public sealed class AutoTurboConcurrencyController
                 if (initialBatch && wid > 0 && initialStaggerMs > 0 &&
                     (shouldSkipInitialStaggerForWorker == null || !shouldSkipInitialStaggerForWorker(wid)))
                 {
-                    await Task.Delay(wid * initialStaggerMs, ct);
+                    try { await Task.Delay(wid * initialStaggerMs, dispatchCt); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested && IsFatalStopSignaled()) { return; }
                 }
+                if (IsFatalStopSignaled() || dispatchCt.IsCancellationRequested) return;
                 if (waitIfGloballyThrottledAsync != null)
                 {
-                    await waitIfGloballyThrottledAsync(ct);
+                    try { await waitIfGloballyThrottledAsync(dispatchCt); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested && IsFatalStopSignaled()) { return; }
                 }
 
                 if (controller != null && controller.TryCancelConnectingIfExcess(wid))
@@ -1976,7 +1979,7 @@ public sealed class AutoTurboConcurrencyController
                     Interlocked.Increment(ref abortedBeforeConnect);
                     return;
                 }
-                if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0 || Volatile.Read(ref journalFatalFlag) != 0)
+                if (ct.IsCancellationRequested || IsFatalStopSignaled() || dispatchCt.IsCancellationRequested)
                 {
                     return;
                 }
@@ -1986,7 +1989,12 @@ public sealed class AutoTurboConcurrencyController
                 WorkerConnectResult<TClient> connectRes;
                 try
                 {
-                    connectRes = await connectWorkerAsync(wid, initialBatch, ct);
+                    connectRes = await connectWorkerAsync(wid, initialBatch, dispatchCt);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && IsFatalStopSignaled())
+                {
+                    controller?.MarkWorkerExited(wid);
+                    return;
                 }
                 finally
                 {
@@ -2044,6 +2052,13 @@ public sealed class AutoTurboConcurrencyController
                     return;
                 }
 
+                if (IsFatalStopSignaled() || dispatchCt.IsCancellationRequested)
+                {
+                    await clientSlot.ReplaceAsync(connectRes.Client, CancellationToken.None);
+                    await clientSlot.DisposeCurrentAsync(CancellationToken.None);
+                    controller?.MarkWorkerExited(wid);
+                    return;
+                }
                 await clientSlot.ReplaceAsync(connectRes.Client, CancellationToken.None);
                 controller?.MarkWorkerConnected(wid);
                 Interlocked.Increment(ref everConnectedWorkers);

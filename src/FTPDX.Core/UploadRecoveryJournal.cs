@@ -1028,6 +1028,17 @@ internal static class UploadRecoveryJournal
     }
 
     private static int _activeBatchScopeDepth;
+    // v2.7.28 (F4): ローカルのスコープ所有数と、外部クロスプロセスロック下での最終永続化成否を分離管理する。
+    private static readonly object LocalBatchScopeSync = new();
+    private static int _localActiveBatchScopeCount;
+    private static bool _pendingBatchFinalization;
+    // v2.7.28 (F3): ReleaseClaimStrict がロック／I/O 障害で失敗した自プロセス終了済み claim ID を記録し、
+    // 保存回復後の次回排他操作で安全に所有者欄を修復する。
+    private static readonly ConcurrentDictionary<string, byte> PendingClaimReleaseRepairIds = new(StringComparer.Ordinal);
+
+    internal static int ActiveBatchScopeDepthForTest { get { lock (LocalBatchScopeSync) return _localActiveBatchScopeCount; } }
+    internal static bool HasPendingBatchFinalizationForTest { get { lock (LocalBatchScopeSync) return _pendingBatchFinalization; } }
+    internal static int PendingClaimReleaseRepairCount => PendingClaimReleaseRepairIds.Count;
     private static readonly AsyncLocal<Action<TimeSpan>?> CurrentLockWaitObserver = new();
     private static readonly AsyncLocal<Action<TimeSpan>?> CurrentJournalOpObserver = new();
     private static bool _batchBackupSeeded;
@@ -1277,6 +1288,96 @@ internal static class UploadRecoveryJournal
         }
     }
 
+    private static int RepairPendingClaimReleasesUnlocked(UploadJournalDocument doc)
+    {
+        if (PendingClaimReleaseRepairIds.IsEmpty) return 0;
+        var repairIds = PendingClaimReleaseRepairIds.Keys.ToArray();
+        int repaired = 0;
+        foreach (string rid in repairIds)
+        {
+            int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, rid, StringComparison.Ordinal));
+            if (idx < 0)
+            {
+                PendingClaimReleaseRepairIds.TryRemove(rid, out _);
+                continue;
+            }
+            var entry = doc.Entries[idx];
+            if (string.Equals(entry.OwnerInstanceId, CurrentInstanceId, StringComparison.Ordinal))
+            {
+                entry.OwnerInstanceId = "";
+                entry.OwnerProcessId = 0;
+                entry.OwnerProcessStartUtcTicks = 0;
+                entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
+                doc.Entries[idx] = entry;
+                repaired++;
+            }
+            else
+            {
+                PendingClaimReleaseRepairIds.TryRemove(rid, out _);
+            }
+        }
+        return repaired;
+    }
+
+    public static int RepairPendingClaimReleasesStrict()
+    {
+        if (PendingClaimReleaseRepairIds.IsEmpty) return 0;
+        return ExecuteWithLock(() =>
+        {
+            var doc = LoadDocumentStrictUnlocked();
+            var snapshotIds = PendingClaimReleaseRepairIds.Keys.ToArray();
+            int repaired = RepairPendingClaimReleasesUnlocked(doc);
+            if (repaired > 0)
+            {
+                SaveDocumentStrictUnlocked(doc, forceCompactWal: true, requireDurableFlush: true);
+                foreach (string rid in snapshotIds) PendingClaimReleaseRepairIds.TryRemove(rid, out _);
+            }
+            return repaired;
+        });
+    }
+
+    private static void FinalizeBatchUnderCrossProcessLockUnlocked()
+    {
+        bool walExistsOnDisk = PathExistsOrThrowIfInaccessible(WalPath);
+        if (_walLineCount > 0 || walExistsOnDisk || !PendingClaimReleaseRepairIds.IsEmpty)
+        {
+            InvalidateBatchCacheUnlocked();
+            var latestDoc = LoadDocumentStrictUnlocked();
+            var repairIds = PendingClaimReleaseRepairIds.Keys.ToArray();
+            int repairedClaims = RepairPendingClaimReleasesUnlocked(latestDoc);
+            if (_walLineCount > 0 || repairedClaims > 0)
+            {
+                SaveDocumentStrictUnlocked(latestDoc, forceCompactWal: true, requireDurableFlush: true);
+                foreach (string rid in repairIds) PendingClaimReleaseRepairIds.TryRemove(rid, out _);
+            }
+            else if (_batchSidecarPending && _batchHighestPersistedGen > 0)
+            {
+                long liveSidecar = ReadGenerationSidecarStrict() ?? 0;
+                if (_batchHighestPersistedGen > liveSidecar)
+                {
+                    WriteGenerationSidecarAtomic(_batchHighestPersistedGen, durableFlushToDisk: true);
+                }
+            }
+        }
+        else
+        {
+            _walAppendBlockedByStaleWalFile = false;
+            if (_batchSidecarPending && _batchHighestPersistedGen > 0)
+            {
+                long liveSidecar = ReadGenerationSidecarStrict() ?? 0;
+                if (_batchHighestPersistedGen > liveSidecar)
+                {
+                    WriteGenerationSidecarAtomic(_batchHighestPersistedGen, durableFlushToDisk: true);
+                }
+            }
+        }
+
+        _batchSidecarPending = false;
+        _batchHighestPersistedGen = 0;
+        _batchBackupSeeded = false;
+        InvalidateBatchCacheUnlocked();
+    }
+
     public static IDisposable BeginBatchScope(Action<TimeSpan>? onLockWaitMeasured = null, Action<TimeSpan>? onJournalOpMeasured = null)
     {
         var prevLockObs = CurrentLockWaitObserver.Value;
@@ -1287,8 +1388,28 @@ internal static class UploadRecoveryJournal
         {
             ExecuteWithLock(() =>
             {
-                _activeBatchScopeDepth++;
-                if (_activeBatchScopeDepth == 1)
+                bool hadPendingPriorFinalization;
+                int newDepth;
+                lock (LocalBatchScopeSync)
+                {
+                    hadPendingPriorFinalization = _pendingBatchFinalization && _localActiveBatchScopeCount == 0;
+                    newDepth = _localActiveBatchScopeCount + 1;
+                }
+                if (hadPendingPriorFinalization)
+                {
+                    FinalizeBatchUnderCrossProcessLockUnlocked();
+                    lock (LocalBatchScopeSync)
+                    {
+                        if (_localActiveBatchScopeCount == 0) _pendingBatchFinalization = false;
+                    }
+                }
+                lock (LocalBatchScopeSync)
+                {
+                    _localActiveBatchScopeCount++;
+                    _activeBatchScopeDepth = _localActiveBatchScopeCount;
+                    newDepth = _localActiveBatchScopeCount;
+                }
+                if (newDepth == 1)
                 {
                     _batchBackupSeeded = false;
                     _batchSidecarPending = false;
@@ -1309,54 +1430,26 @@ internal static class UploadRecoveryJournal
 
     private static void EndBatchScopeStrict()
     {
+        bool shouldFinalize;
+        lock (LocalBatchScopeSync)
+        {
+            if (_localActiveBatchScopeCount > 0) _localActiveBatchScopeCount--;
+            _activeBatchScopeDepth = _localActiveBatchScopeCount;
+            shouldFinalize = _localActiveBatchScopeCount == 0;
+            if (shouldFinalize) _pendingBatchFinalization = true;
+        }
+        if (!shouldFinalize) return;
+
         ExecuteWithLock(() =>
         {
-            if (_activeBatchScopeDepth > 0) _activeBatchScopeDepth--;
-            if (_activeBatchScopeDepth == 0)
+            lock (LocalBatchScopeSync)
             {
-                try
-                {
-                    // v2.7.26 (N1): ローカルの旧フラグ (_walAppendBlockedByStaleWalFile) だけを根拠に同名 WAL を
-                    // 削除することを厳格禁止する。排他ロック内でキャッシュを破棄し最新の主ファイル＋WAL を再読込することで、
-                    // 他プロセスが旧 WAL を清掃して新規に追記した現世代 WAL を誤削除せず確実に統合保全する。
-                    bool walExistsOnDisk = PathExistsOrThrowIfInaccessible(WalPath);
-                    if (_walLineCount > 0 || walExistsOnDisk)
-                    {
-                        InvalidateBatchCacheUnlocked();
-                        var latestDoc = LoadDocumentStrictUnlocked();
-                        if (_walLineCount > 0)
-                        {
-                            SaveDocumentStrictUnlocked(latestDoc, forceCompactWal: true, requireDurableFlush: true);
-                        }
-                        else if (_batchSidecarPending && _batchHighestPersistedGen > 0)
-                        {
-                            long liveSidecar = ReadGenerationSidecarStrict() ?? 0;
-                            if (_batchHighestPersistedGen > liveSidecar)
-                            {
-                                WriteGenerationSidecarAtomic(_batchHighestPersistedGen, durableFlushToDisk: true);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        _walAppendBlockedByStaleWalFile = false;
-                        if (_batchSidecarPending && _batchHighestPersistedGen > 0)
-                        {
-                            long liveSidecar = ReadGenerationSidecarStrict() ?? 0;
-                            if (_batchHighestPersistedGen > liveSidecar)
-                            {
-                                WriteGenerationSidecarAtomic(_batchHighestPersistedGen, durableFlushToDisk: true);
-                            }
-                        }
-                    }
-                }
-                finally
-                {
-                    _batchSidecarPending = false;
-                    _batchHighestPersistedGen = 0;
-                    _batchBackupSeeded = false;
-                    InvalidateBatchCacheUnlocked();
-                }
+                if (_localActiveBatchScopeCount > 0) return true;
+            }
+            FinalizeBatchUnderCrossProcessLockUnlocked();
+            lock (LocalBatchScopeSync)
+            {
+                if (_localActiveBatchScopeCount == 0) _pendingBatchFinalization = false;
             }
             return true;
         });
@@ -2181,6 +2274,7 @@ internal static class UploadRecoveryJournal
             ExecuteWithLock(() =>
             {
                 var doc = LoadDocumentStrictUnlocked();
+                bool modified = false;
                 int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, entryId, StringComparison.Ordinal));
                 if (idx >= 0)
                 {
@@ -2192,12 +2286,28 @@ internal static class UploadRecoveryJournal
                         entry.OwnerProcessStartUtcTicks = 0;
                         entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
                         doc.Entries[idx] = entry;
-                        SaveDocumentStrictUnlocked(doc);
+                        modified = true;
                     }
                 }
+                var pendingRepairIds = PendingClaimReleaseRepairIds.Keys.ToArray();
+                int extraRepaired = RepairPendingClaimReleasesUnlocked(doc);
+                if (modified || extraRepaired > 0)
+                {
+                    SaveDocumentStrictUnlocked(doc);
+                }
+                PendingClaimReleaseRepairIds.TryRemove(entryId, out _);
+                foreach (string rid in pendingRepairIds) PendingClaimReleaseRepairIds.TryRemove(rid, out _);
                 UnmarkActiveInProcess(entryId);
                 return true;
             });
+        }
+        catch
+        {
+            if (!string.IsNullOrWhiteSpace(entryId))
+            {
+                PendingClaimReleaseRepairIds[entryId] = 1;
+            }
+            throw;
         }
         finally
         {
@@ -4619,7 +4729,29 @@ internal static class UploadRecoveryJournal
             {
                 InvalidateBatchCacheUnlocked();
                 _lastLoadPerformedMigration = false;
+                bool needPriorFin;
+                lock (LocalBatchScopeSync)
+                {
+                    needPriorFin = _pendingBatchFinalization && _localActiveBatchScopeCount == 0;
+                }
+                if (needPriorFin)
+                {
+                    FinalizeBatchUnderCrossProcessLockUnlocked();
+                    lock (LocalBatchScopeSync)
+                    {
+                        if (_localActiveBatchScopeCount == 0) _pendingBatchFinalization = false;
+                    }
+                }
                 var doc = LoadDocumentStrictUnlocked();
+                if (!PendingClaimReleaseRepairIds.IsEmpty)
+                {
+                    var repairIds = PendingClaimReleaseRepairIds.Keys.ToArray();
+                    if (RepairPendingClaimReleasesUnlocked(doc) > 0)
+                    {
+                        SaveDocumentStrictUnlocked(doc, forceCompactWal: true, requireDurableFlush: true);
+                    }
+                    foreach (string rid in repairIds) PendingClaimReleaseRepairIds.TryRemove(rid, out _);
+                }
                 bool migrated = _lastLoadPerformedMigration;
                 _lastLoadPerformedMigration = false;
                 return new JournalPreflightResult(

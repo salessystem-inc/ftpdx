@@ -1,3 +1,18 @@
+## [2.7.28] - 2026-12-28
+
+### Resolve All 5 P2 Issues From v2.7.27 Deep Review (F1–F5) & Expand Regression Tests
+- **F1 (P2) Propagate Common Journal Stop to Pre-Connect Waits & Internal Dispatch Gate (`TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - Wired `dispatchCt` into initial stagger, pre-connect throttle, and worker connect with post-connect fatal-stop checks, and added `dispatchStopCts` to `TryAcquireTransferDispatchGateAsync` so waiting workers wake immediately without cancelling already-started remote mutations.
+- **F2 (P2) Separate Unsent Held, Post-Transmission Uncertain & Published-Pending-Verify (`FtpTransferEngine.cs` / `MainForm.cs` / `MainWindow.cs` / `lang/*.json`)**:
+  - Added monotonic `UploadJobRemoteStage` tracking (emitting `UploadStor` before `UploadTempAsync`, including 0-byte uploads), `CollectUnfinishedJobsWithSafetyFlagsDetailed`, `TransferResult.PostTransmissionUncertainCount` / `PublishedPendingVerifyCount`, and WinForms/Desktop breakdown (`msg.transfer_journal_uncertain_suffix`).
+- **F3 (P2) Structured Notification & Deferred Claim Repair for Standalone `ReleaseClaimStrict` Faults (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - Added `PendingClaimReleaseRepairIds` + `RepairPendingClaimReleasesStrict()` (also invoked in `PreflightCheckAndMigrateStrict` / `FinalizeBatchUnderCrossProcessLockUnlocked`) and `SafeUploadRemoteOps.OnPostCommitJournalFault` so completed files stay `Completed` while propagating `IsJournalFatal` to stop unsent jobs.
+- **F4 (P2) Separate Local Batch Scope Ownership From External Lock Finalization (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - Decoupled `_localActiveBatchScopeCount` / `_localActiveBatchCommitScopeCount` from `_pendingBatchFinalization` / `_pendingBatchCommitFinalization` in both `UploadRecoveryJournal` and `DownloadPathOwnershipMap` so an `End` lock failure never leaks depth or disables future batch finalizations.
+- **F5 (P2) Surface Download Ownership Metadata Finalization Failures to Results & Both GUIs (`FtpTransferEngine.cs` / `MainForm.cs` / `MainWindow.cs` / `lang/*.json`)**:
+  - Replaced silent `catch { }` on `dlOwnershipBatchScope.Dispose()` (and protected `BeginBatchCommitScope`) with `TransferResult.DownloadOwnershipFinalizationFailed` / `DownloadOwnershipFinalizationError` and dedicated WinForms/Desktop status (`msg.transfer_download_ownership_warning`) while preserving saved files.
+- **Tests (1,017 -> 1,023 Core Tests)**: Added 6 targeted F1–F5 regression tests in `Schema13UpgradeCompatibilityTests.cs`.
+
 ## [2.7.27] - 2026-12-28
 
 ### Narrow `UploadRecoveryJournal.ExecuteWithLock` Exception Wrapping (Fix `V2310_P1_03`) & Clear 5 `CS8602` Warnings
