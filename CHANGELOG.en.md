@@ -1,3 +1,11 @@
+## [2.7.11] - 2026-12-28
+
+### Fix Test Preconditions in 2 Core Tests (979 Core Tests Full Pass, Production Code Unchanged)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V275_P2_03_04_DirectOverwriteCapabilityCacheSingleFlight_AndAccurateConcurrentConnectionsAndWatchdogDiagnostics`: Passed `connectionGeneration: 1` in step (2) so the 8-worker Single-Flight check runs on a fresh generation instead of hitting step (1)'s v2.7.8 P2-02 30-second `Unknown` cooldown.
+  - `V278_P1_02_TempResume_PreservesServerArchiveBakAndTrashFolderWithZeroDele_AndKeepsJournalOnUnknownManagedOld`: Updated the fault-injection hook in case (3) so that once the `._ftpdx_unkold3.ftpdxold` probe starts, parent-directory `MLSD`/`LIST` fallbacks also return `421`, ensuring true `RemoteFileExistence.Unknown` (plus added a zero-`DELE` assertion).
+- Production code (`src/`, `MainForm.cs`), Journal Schema 13, and Manifest Schema 3 remain unchanged from v2.7.10.
+
 ## [2.7.10] - 2026-12-28
 
 ### Fix Policy Class Name in `AutoRecovery3Tests.cs` (Resolve CS0103 Across All 3 OSes)

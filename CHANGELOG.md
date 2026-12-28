@@ -1,3 +1,11 @@
+## [2.7.11] - 2026-12-28
+
+### 回帰テスト 2 件の前提条件修正（Core 979 件全合格対応・本番エンジン非変更）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V275_P2_03_04_DirectOverwriteCapabilityCacheSingleFlight_AndAccurateConcurrentConnectionsAndWatchdogDiagnostics`: v2.7.8 (P2-02) で導入した `Unknown` 30 秒クールダウンが Step (1) 実行後の同一接続世代 (`connectionGeneration: 0`) に効く仕様へ合わせ、Step (2) の 8 並列 Single-Flight 検証を新世代 (`connectionGeneration: 1`) で実行するよう整合。
+  - `V278_P1_02_TempResume_PreservesServerArchiveBakAndTrashFolderWithZeroDele_AndKeepsJournalOnUnknownManagedOld`: Case (3) で管理用 OLD (`._ftpdx_unkold3.ftpdxold`) への `MLST 421` 後に親フォルダ `/site` の `MLSD`/`LIST` フォールバックが成功してしまっていた障害注入フックを修正し、OLD 照会開始後の親一覧にも `421` を返して真の `RemoteFileExistence.Unknown` を再現（対象 OLD への `DELE` ゼロ検証も追加）。
+- 本番コード（`src/`・`MainForm.cs`）・Schema 13・保全マニフェスト Schema 3 は v2.7.10 から非変更。
+
 ## [2.7.10] - 2026-12-28
 
 ### `AutoRecovery3Tests.cs` のクラス名修正（CS0103 解消・全 3 OS ビルド対応）
