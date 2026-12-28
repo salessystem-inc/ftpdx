@@ -1,3 +1,20 @@
+## [2.7.26] - 2026-12-28
+
+### Resolve All 6 P2 Issues From v2.7.25 Deep Review (N1–N6) & Expand Regression Tests
+- **N1 (P2) Prevent Stale Local Flag From Deleting Another Process's Current-Gen WAL (`UploadRecoveryJournal.cs`)**:
+  - Removed blind WAL deletion based on `_walAppendBlockedByStaleWalFile` in `EndBatchScopeStrict`; always invalidates cache and reloads latest primary + WAL under cross-process lock, compacting any current-gen records appended by another process before cleanup.
+- **N2 (P2) Guarantee Durable `Flush(true)` Before Remote Archive Rename (`UploadRecoveryJournal.cs`)**:
+  - Added `requireDurableFlush` to `SaveDocumentStrictUnlocked` and passed `forceCompactWal: true, requireDurableFlush: true` from `TryCommitReservedOldRemotePathStrict` so archived old path + `OldStagedPending` are durably flushed before `RenameAsync(MAIN, OLD)` even on size-unchanged batch uploads.
+- **N3 (P2) Uniform Structured Classification for `.bak` Copy, Dir Prep & Mutex Timeout (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - Classified `ExecuteWithLock` lock timeouts/raw I/O exceptions and `SaveDocumentStrictUnlocked` dir-prep/`.bak` copy failures as `JournalLoadFailureKind.IoOrPermissionError`, and prevented `ReleaseClaimStrict` failures in `finally` from masking primary exceptions.
+- **N4 (P2) Wake Waiting Workers, Block Post-Stop Jobs & Separate Journal Hold From True Deferred Expiry (`TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - Added `stopNewDispatchCts` inside `RunManagedWorkerPoolWithSlotAsync` (and immediate `pipelineProducerCts.Cancel()` on `journalFatal`), waking idle channel/throttle/deferred waits, re-checking fatal stop flags immediately after awaits before invoking `processJobAsync`, and keeping pre-deadline deferred items as held instead of `DeferredReverifyExpired`.
+- **N5 (P2) Protect `BeginBatchScope` Acquisition Inside `try/finally` Cleanup & Result Return (`FtpTransferEngine.cs`)**:
+  - Moved upload/download batch scope acquisition inside `try/finally` so mutex failures cleanly cancel/drain producers, heartbeat, and pooled clients and return a structured `BlockedByJournal` `TransferResult` with all unsent jobs held.
+- **N6 (P2) Scoped Multi-Window Auto-Turbo Exclusion for Long Recovery Preservation (`TransferPerformanceMonitor.cs` / `FtpTransferEngine.cs`)**:
+  - Added `BeginRecoveryPreservationScope()` backed by `_activeRecoveryPreservationCount` so every window (including across forced stabilization resets) overlapping an active preservation is excluded until the first completely clean window after all scopes dispose.
+- **Tests (1,011 -> 1,017 Core Tests)**: Added 6 targeted regression tests covering N1–N6 in `Schema13UpgradeCompatibilityTests.cs`.
+
 ## [2.7.25] - 2026-12-28
 
 ### Fix Atomic Window Baseline Initialization in `V2723_Perf` Test (1,011 Core Tests Full Pass, Production Code Unchanged)

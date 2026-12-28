@@ -28729,7 +28729,15 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             if (!journalRemoved)
             {
-                UploadRecoveryJournal.ReleaseClaimStrict(journal.Id);
+                try
+                {
+                    UploadRecoveryJournal.ReleaseClaimStrict(journal.Id);
+                }
+                catch (Exception relEx)
+                {
+                    log($"[復旧ジャーナル所有解放警告] {journal.Id}: {relEx.Message}");
+                    UploadRecoveryJournal.UnmarkActiveInProcess(journal.Id);
+                }
             }
             else
             {
@@ -31351,10 +31359,54 @@ public class FtpTransferEngine : IAsyncDisposable
         string? journalFatalMessage = null;
         string? batchScopeDisposeJournalError = null;
         JournalLoadFailureKind batchScopeDisposeJournalKind = JournalLoadFailureKind.None;
-        var ulJournalBatchScope = hasUploadJobs ? UploadRecoveryJournal.BeginBatchScope(waitDur => perfMonitor.RecordLockWaitDuration(waitDur), opDur => perfMonitor.RecordJournalOperationDuration(opDur)) : null;
-        using (var _dlOwnershipBatchScope = hasDownloadJobs ? DownloadPathOwnershipMap.BeginBatchCommitScope(waitDur => perfMonitor.RecordLockWaitDuration(waitDur)) : null)
+        IDisposable? ulJournalBatchScope = null;
+        IDisposable? dlOwnershipBatchScope = null;
         try
         {
+        // v2.7.26 (N5): BeginBatchScope / BeginBatchCommitScope 取得自体を try/finally 保護範囲内に配置し、
+        // 排他ロック取得失敗時にも producer・heartbeat・共有接続・最終 TransferResult（全未実行保留）を確実に回収返却する。
+        if (hasUploadJobs)
+        {
+            try
+            {
+                ulJournalBatchScope = UploadRecoveryJournal.BeginBatchScope(
+                    waitDur => perfMonitor.RecordLockWaitDuration(waitDur),
+                    opDur => perfMonitor.RecordJournalOperationDuration(opDur));
+            }
+            catch (NonRetryableTransferException scopeBeginNrEx)
+            {
+                var fk = scopeBeginNrEx.JournalFailureKind != JournalLoadFailureKind.None
+                    ? scopeBeginNrEx.JournalFailureKind
+                    : JournalLoadFailureKind.IoOrPermissionError;
+                Volatile.Write(ref journalFatalKindInt, (int)fk);
+                journalFatalMessage = scopeBeginNrEx.Message;
+                Interlocked.Exchange(ref journalFatalFlag, 1);
+                try { pipelineProducerCts?.Cancel(); } catch { }
+                log($"[復旧ジャーナル共通保護停止] バッチ開始時の排他・初期化に失敗したため全 {jobs.Count:N0} 件を未送信のまま保留します（分類={fk}）: {scopeBeginNrEx.Message}");
+                transferPoolSummary = new ManagedWorkerPoolSummary(
+                    0, 0, 0, 0, 0, AuthFailed: false, SecurityRejected: false,
+                    FatalErrorMessage: scopeBeginNrEx.Message,
+                    JournalFatal: true, JournalFailureKind: fk, JournalFatalMessage: scopeBeginNrEx.Message);
+            }
+            catch (Exception scopeBeginEx)
+            {
+                Volatile.Write(ref journalFatalKindInt, (int)JournalLoadFailureKind.IoOrPermissionError);
+                journalFatalMessage = scopeBeginEx.Message;
+                Interlocked.Exchange(ref journalFatalFlag, 1);
+                try { pipelineProducerCts?.Cancel(); } catch { }
+                log($"[復旧ジャーナル共通保護停止] バッチ開始時の排他・初期化に失敗したため全 {jobs.Count:N0} 件を未送信のまま保留します（分類=IoOrPermissionError）: {scopeBeginEx.Message}");
+                transferPoolSummary = new ManagedWorkerPoolSummary(
+                    0, 0, 0, 0, 0, AuthFailed: false, SecurityRejected: false,
+                    FatalErrorMessage: scopeBeginEx.Message,
+                    JournalFatal: true, JournalFailureKind: JournalLoadFailureKind.IoOrPermissionError, JournalFatalMessage: scopeBeginEx.Message);
+            }
+        }
+        if (Volatile.Read(ref journalFatalFlag) == 0 && hasDownloadJobs)
+        {
+            dlOwnershipBatchScope = DownloadPathOwnershipMap.BeginBatchCommitScope(waitDur => perfMonitor.RecordLockWaitDuration(waitDur));
+        }
+
+        if (Volatile.Read(ref journalFatalFlag) == 0)
         using (perfMonitor.MeasurePhase(TransferPhaseKind.FileTransfer))
         transferPoolSummary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<(int Index, TransferJob Job), IRemoteStorageClient>(
             jobReader: activeJobReader,
@@ -32079,24 +32131,28 @@ public class FtpTransferEngine : IAsyncDisposable
                                                 explicitOverwriteApproved = stBatch == 1;
                                             }
 
-                                            perfMonitor.RecordRecoveryPreservationOverhead();
-                                            stageWatchdog.EnterStage(workerIdx, TransferStageKind.AutoRecovery, job.RemotePath);
-                                            var (preRecRes, handoverToken) = await TryRecoverBlockingEntryForReuploadAsync(
-                                                workerClient,
-                                                connInfoSnapshot,
-                                                sessionId,
-                                                job.RemotePath,
-                                                log,
-                                                token,
-                                                callerHoldsCircuitBreakerLease: siteCircuitBreaker != null,
-                                                callerCircuitBreakerEpoch: activeAttemptCbEpoch,
-                                                localSourcePath: job.LocalPath,
-                                                overwriteApprovedByUser: explicitOverwriteApproved,
-                                                isNormalBackupEnabled: backupSummary is { Enabled: true },
-                                                confirmStrictServerMutationAsync: overwritePolicy?.ConfirmStrictServerMutationAsync,
-                                                expectedCurrentSourceSha256: job.ExpectedSourceIdentity?.Sha256 ?? jobSourceState.ProvenSha256,
-                                                expectedCurrentSourceSize: currentLocalSize,
-                                                currentJobExecutionId: jobExecutionIds[jobIndex]);
+                                            ReuploadPreRecoveryResult preRecRes;
+                                            PreservedReuploadHandoverToken? handoverToken;
+                                            using (perfMonitor.BeginRecoveryPreservationScope())
+                                            {
+                                                stageWatchdog.EnterStage(workerIdx, TransferStageKind.AutoRecovery, job.RemotePath);
+                                                (preRecRes, handoverToken) = await TryRecoverBlockingEntryForReuploadAsync(
+                                                    workerClient,
+                                                    connInfoSnapshot,
+                                                    sessionId,
+                                                    job.RemotePath,
+                                                    log,
+                                                    token,
+                                                    callerHoldsCircuitBreakerLease: siteCircuitBreaker != null,
+                                                    callerCircuitBreakerEpoch: activeAttemptCbEpoch,
+                                                    localSourcePath: job.LocalPath,
+                                                    overwriteApprovedByUser: explicitOverwriteApproved,
+                                                    isNormalBackupEnabled: backupSummary is { Enabled: true },
+                                                    confirmStrictServerMutationAsync: overwritePolicy?.ConfirmStrictServerMutationAsync,
+                                                    expectedCurrentSourceSha256: job.ExpectedSourceIdentity?.Sha256 ?? jobSourceState.ProvenSha256,
+                                                    expectedCurrentSourceSize: currentLocalSize,
+                                                    currentJobExecutionId: jobExecutionIds[jobIndex]);
+                                            }
                                             preservedHandoverForJob = handoverToken;
                                             if (preRecRes.Outcome == ReuploadPreRecoveryOutcome.PublishedAndVerified)
                                             {
@@ -32624,6 +32680,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         {
                             Volatile.Write(ref journalFatalKindInt, (int)retryRes.JournalFailureKind);
                             journalFatalMessage = lastErr ?? $"復旧ジャーナルの共通障害({retryRes.JournalFailureKind})を検知しました";
+                            try { pipelineProducerCts?.Cancel(); } catch { }
                             log($"[復旧ジャーナル共通保護停止] 転送中に共通障害を検知したため新規転送の投入を停止し、未着手ファイルを保留します（分類={retryRes.JournalFailureKind}）: {journalFatalMessage}");
                         }
                         bool hadTransmittedBytes = job.IsUpload &&
@@ -32974,6 +33031,7 @@ public class FtpTransferEngine : IAsyncDisposable
             onDeferredQueueCountChanged: cnt => Interlocked.Exchange(ref liveDeferredQueueCount, cnt),
             onJournalFatal: (jKind, jMsg) =>
             {
+                try { pipelineProducerCts?.Cancel(); } catch { }
                 if (Interlocked.Exchange(ref journalFatalFlag, 1) == 0)
                 {
                     Volatile.Write(ref journalFatalKindInt, (int)jKind);
@@ -33053,6 +33111,10 @@ public class FtpTransferEngine : IAsyncDisposable
             while (sharedPreConnected.TryDequeue(out var unusedCli))
             {
                 try { await unusedCli.DisposeAsync(); } catch { }
+            }
+            if (dlOwnershipBatchScope != null)
+            {
+                try { dlOwnershipBatchScope.Dispose(); } catch { }
             }
             if (ulJournalBatchScope != null)
             {

@@ -1316,17 +1316,19 @@ internal static class UploadRecoveryJournal
             {
                 try
                 {
-                    // v1.9.0: バッチ終了時に未コンパクションの WAL があれば recovery_journal.json へ原子的に統合確定し .wal を削除
-                    if (_walLineCount > 0 || (File.Exists(WalPath) && !_walAppendBlockedByStaleWalFile))
+                    // v2.7.26 (N1): ローカルの旧フラグ (_walAppendBlockedByStaleWalFile) だけを根拠に同名 WAL を
+                    // 削除することを厳格禁止する。排他ロック内でキャッシュを破棄し最新の主ファイル＋WAL を再読込することで、
+                    // 他プロセスが旧 WAL を清掃して新規に追記した現世代 WAL を誤削除せず確実に統合保全する。
+                    bool walExistsOnDisk = PathExistsOrThrowIfInaccessible(WalPath);
+                    if (_walLineCount > 0 || walExistsOnDisk)
                     {
+                        InvalidateBatchCacheUnlocked();
                         var latestDoc = LoadDocumentStrictUnlocked();
-                        SaveDocumentStrictUnlocked(latestDoc, forceCompactWal: true);
-                    }
-                    else if (File.Exists(WalPath) && _walAppendBlockedByStaleWalFile)
-                    {
-                        try { File.Delete(WalPath); } catch { }
-                        _walAppendBlockedByStaleWalFile = File.Exists(WalPath);
-                        if (_batchSidecarPending && _batchHighestPersistedGen > 0)
+                        if (_walLineCount > 0)
+                        {
+                            SaveDocumentStrictUnlocked(latestDoc, forceCompactWal: true, requireDurableFlush: true);
+                        }
+                        else if (_batchSidecarPending && _batchHighestPersistedGen > 0)
                         {
                             long liveSidecar = ReadGenerationSidecarStrict() ?? 0;
                             if (_batchHighestPersistedGen > liveSidecar)
@@ -1335,12 +1337,16 @@ internal static class UploadRecoveryJournal
                             }
                         }
                     }
-                    else if (_batchSidecarPending && _batchHighestPersistedGen > 0)
+                    else
                     {
-                        long liveSidecar = ReadGenerationSidecarStrict() ?? 0;
-                        if (_batchHighestPersistedGen > liveSidecar)
+                        _walAppendBlockedByStaleWalFile = false;
+                        if (_batchSidecarPending && _batchHighestPersistedGen > 0)
                         {
-                            WriteGenerationSidecarAtomic(_batchHighestPersistedGen);
+                            long liveSidecar = ReadGenerationSidecarStrict() ?? 0;
+                            if (_batchHighestPersistedGen > liveSidecar)
+                            {
+                                WriteGenerationSidecarAtomic(_batchHighestPersistedGen, durableFlushToDisk: true);
+                            }
                         }
                     }
                 }
@@ -1819,18 +1825,18 @@ internal static class UploadRecoveryJournal
 
         var lockObserver = CurrentLockWaitObserver.Value;
         var opObserver = CurrentJournalOpObserver.Value;
-        if (lockObserver == null && opObserver == null)
-        {
-            return PlatformServices.CrossProcessLock.ExecuteWithLock(
-                mutexName,
-                EffectiveDirectory,
-                TimeSpan.FromSeconds(10),
-                "復旧ジャーナルのプロセス間ロックを10秒以内に取得できませんでした。",
-                action);
-        }
-        var totalSw = Stopwatch.StartNew();
+        var totalSw = (lockObserver != null || opObserver != null) ? Stopwatch.StartNew() : null;
         try
         {
+            if (totalSw == null)
+            {
+                return PlatformServices.CrossProcessLock.ExecuteWithLock(
+                    mutexName,
+                    EffectiveDirectory,
+                    TimeSpan.FromSeconds(10),
+                    "復旧ジャーナルのプロセス間ロックを10秒以内に取得できませんでした。",
+                    action);
+            }
             return PlatformServices.CrossProcessLock.ExecuteWithLock(
                 mutexName,
                 EffectiveDirectory,
@@ -1842,10 +1848,36 @@ internal static class UploadRecoveryJournal
                     return action();
                 });
         }
+        catch (NonRetryableTransferException)
+        {
+            // 既に構造化分類済みの共通ジャーナル障害または個別安全停止例外はそのまま伝播する
+            throw;
+        }
+        catch (TimeoutException tex)
+        {
+            // v2.7.26 (N3): 通常のジャーナル API での排他ロック取得タイムアウトも構造化共通障害へ統一分類する
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"復旧ジャーナル({JournalPath})の排他ロック取得がタイムアウトしました: {tex.Message}",
+                tex,
+                journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // v2.7.26 (N3): ジャーナル境界で発生した生の I/O・権限障害も構造化共通障害へ統一分類する
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"復旧ジャーナル({JournalPath})のアクセスまたは保存処理で I/O・権限障害が発生しました: {ex.Message}",
+                ex,
+                journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
+        }
         finally
         {
-            totalSw.Stop();
-            opObserver?.Invoke(totalSw.Elapsed);
+            if (totalSw != null)
+            {
+                totalSw.Stop();
+                opObserver?.Invoke(totalSw.Elapsed);
+            }
         }
     }
 
@@ -2405,7 +2437,8 @@ internal static class UploadRecoveryJournal
             entry.StagedCurrentMainHistory ??= new List<string>();
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
             doc.Entries[idx] = CloneEntry(entry);
-            SaveDocumentStrictUnlocked(doc);
+            // v2.7.26 (N2): サーバー旧ファイル退避 (Rename) 実行前に確定退避先と OldStagedPending を必ずディスク同期保存する
+            SaveDocumentStrictUnlocked(doc, forceCompactWal: true, requireDurableFlush: true);
             return true;
         });
     }
@@ -6112,28 +6145,52 @@ internal static class UploadRecoveryJournal
         return true;
     }
 
-    private static void SaveDocumentStrictUnlocked(UploadJournalDocument doc, bool forceCompactWal = false, bool isMigration = false)
-    {
-        string dir = EffectiveDirectory;
-        if (!string.IsNullOrEmpty(dir) &&
-            (!_securedDirOnce || !string.Equals(_securedDirPath, dir, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(dir)))
-        {
-            PlatformServices.AppDataPaths.EnsureSecureDirectory(dir);
-            _securedDirOnce = true;
-            _securedDirPath = dir;
-        }
+    internal static Action<long, bool, bool>? OnPrimarySavedForTest { get; set; }
 
+    private static void SaveDocumentStrictUnlocked(
+        UploadJournalDocument doc,
+        bool forceCompactWal = false,
+        bool isMigration = false,
+        bool requireDurableFlush = false)
+    {
         bool inBatch = _activeBatchScopeDepth > 0;
         bool hasRiskyState = doc.Entries.Any(IsRiskyJournalEntry);
-        bool durableFlush = isMigration || !inBatch || forceCompactWal;
+        bool durableFlush = requireDurableFlush || isMigration || !inBatch || forceCompactWal;
 
-        if (!inBatch || !_batchBackupSeeded || isMigration)
+        try
         {
-            if (PathExistsOrThrowIfInaccessible(JournalPath) && TryParseJournalFile(JournalPath, out _) != JournalParseKind.Invalid)
+            string dir = EffectiveDirectory;
+            if (!string.IsNullOrEmpty(dir) &&
+                (!_securedDirOnce || !string.Equals(_securedDirPath, dir, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(dir)))
             {
-                File.Copy(JournalPath, BackupJournalPath, overwrite: true);
-                if (inBatch) _batchBackupSeeded = true;
+                PlatformServices.AppDataPaths.EnsureSecureDirectory(dir);
+                _securedDirOnce = true;
+                _securedDirPath = dir;
             }
+
+            if (!inBatch || !_batchBackupSeeded || isMigration)
+            {
+                if (PathExistsOrThrowIfInaccessible(JournalPath) && TryParseJournalFile(JournalPath, out _) != JournalParseKind.Invalid)
+                {
+                    File.Copy(JournalPath, BackupJournalPath, overwrite: true);
+                    if (inBatch) _batchBackupSeeded = true;
+                }
+            }
+        }
+        catch (NonRetryableTransferException)
+        {
+            InvalidateBatchCacheUnlocked();
+            throw;
+        }
+        catch (Exception prepEx)
+        {
+            // v2.7.26 (N3): ディレクトリ準備や .bak 複製での共有違反・権限障害も構造化共通障害へ統一分類する
+            InvalidateBatchCacheUnlocked();
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"復旧ジャーナル保存前のディレクトリ準備またはバックアップ複製({BackupJournalPath})に失敗しました: {prepEx.Message}",
+                prepEx,
+                journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
         }
 
         long sidecarGen = (inBatch && _cachedDoc != null) ? _cachedDoc.Generation : (ReadGenerationSidecarStrict() ?? 0);
@@ -6154,7 +6211,7 @@ internal static class UploadRecoveryJournal
             }
             PlatformServices.AppDataPaths.EnsureSecureFile(tmp);
             File.Move(tmp, JournalPath, overwrite: true);
-            if (!inBatch || hasRiskyState)
+            if (!inBatch || hasRiskyState || requireDurableFlush)
             {
                 PlatformServices.AppDataPaths.EnsureSecureFile(JournalPath);
             }
@@ -6170,7 +6227,7 @@ internal static class UploadRecoveryJournal
                 journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
         }
 
-        if (inBatch && !hasRiskyState && !forceCompactWal && !isMigration)
+        if (inBatch && !hasRiskyState && !forceCompactWal && !isMigration && !requireDurableFlush)
         {
             _batchSidecarPending = true;
             if (doc.Generation > _batchHighestPersistedGen) _batchHighestPersistedGen = doc.Generation;
@@ -6182,8 +6239,8 @@ internal static class UploadRecoveryJournal
             if (doc.Generation > _batchHighestPersistedGen) _batchHighestPersistedGen = doc.Generation;
         }
 
-        // v2.7.23 (R1): 旧 WAL の削除に失敗してファイルが残存した場合は _walAppendBlockedByStaleWalFile = true とし、
-        // 残存する旧 WAL へ新世代レコードが追記されて世代混在を自己生成する経路を完全遮断する。
+        OnPrimarySavedForTest?.Invoke(doc.Generation, durableFlush, requireDurableFlush);
+
         bool hadWal = _walLineCount > 0 || File.Exists(WalPath);
         if (hadWal || forceCompactWal)
         {

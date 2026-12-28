@@ -1098,6 +1098,8 @@ public sealed class TransferPerformanceMonitor
     private long _atomicWindowStartMeasuredBytes;
     private int _atomicWindowStartFiles;
     private bool _windowHadRetryOrRollback;
+    // v2.7.26 (N6): 複数ウィンドウにまたがる長い復旧保全 (RETR) を全重複区間で除外するための進行中カウンタ
+    private int _activeRecoveryPreservationCount;
     private readonly List<ProcessingWorkerHistoryEvent> _windowProcessingEvents = new();
     private readonly HashSet<long> _windowSeenProcessingSeqs = new();
     private int _windowCompletedFiles;
@@ -1488,6 +1490,49 @@ public sealed class TransferPerformanceMonitor
         {
             _windowHadRetryOrRollback = true;
         }
+    }
+
+    private sealed class RecoveryPreservationScopeHandle : IDisposable
+    {
+        private readonly TransferPerformanceMonitor _owner;
+        private int _disposed;
+        public RecoveryPreservationScopeHandle(TransferPerformanceMonitor owner) => _owner = owner;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _owner.EndRecoveryPreservationScope();
+            }
+        }
+    }
+
+    /// <summary>
+    /// v2.7.26 (N6): 復旧保全の開始から終了までをスコープ管理し、複数ウィンドウや強制リセットを跨ぐ
+    /// 長時間の保全処理が重なったすべての速度評価ウィンドウを Auto-Turbo 比較対象から除外する。
+    /// </summary>
+    public IDisposable BeginRecoveryPreservationScope()
+    {
+        lock (_sync)
+        {
+            _activeRecoveryPreservationCount++;
+            _windowHadRetryOrRollback = true;
+        }
+        return new RecoveryPreservationScopeHandle(this);
+    }
+
+    private void EndRecoveryPreservationScope()
+    {
+        lock (_sync)
+        {
+            if (_activeRecoveryPreservationCount > 0) _activeRecoveryPreservationCount--;
+            // 保全が終了したウィンドウ自身も保全負荷と重複しているため除外フラグを維持する
+            _windowHadRetryOrRollback = true;
+        }
+    }
+
+    public int ActiveRecoveryPreservationCount
+    {
+        get { lock (_sync) return _activeRecoveryPreservationCount; }
     }
     public void RecordThrottleHit(TimeSpan? waitDuration = null)
     {
@@ -1999,7 +2044,7 @@ public sealed class TransferPerformanceMonitor
         _atomicWindowStartBytes = nowBytes;
         _atomicWindowStartMeasuredBytes = nowMeasuredBytes;
         _atomicWindowStartFiles = nowFiles;
-        _windowHadRetryOrRollback = false;
+        _windowHadRetryOrRollback = _activeRecoveryPreservationCount > 0;
         _windowBucketCounts[FileSizeBucket.Small] = 0;
         _windowBucketCounts[FileSizeBucket.Medium] = 0;
         _windowBucketCounts[FileSizeBucket.Large] = 0;
@@ -2230,7 +2275,7 @@ public sealed class TransferPerformanceMonitor
 
             long deltaBytes = Math.Max(0, nowMeasuredBytes - _atomicWindowStartMeasuredBytes);
             int deltaFiles = Math.Max(0, nowFiles - _atomicWindowStartFiles);
-            bool hadRetryOrRollback = _windowHadRetryOrRollback;
+            bool hadRetryOrRollback = _windowHadRetryOrRollback || _activeRecoveryPreservationCount > 0;
             FileSizeBucket domBucket = ResolveCurrentWindowDominantBucketUnlocked();
 
             snapshot = new AtomicPerformanceWindowSnapshot(

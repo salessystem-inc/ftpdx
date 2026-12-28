@@ -700,6 +700,359 @@ public sealed class Schema13UpgradeCompatibilityTests
         Assert.Equal(UploadJournalState.ManualReviewRequired, kept.State);
     }
 
+
+    // =========================================================================
+    // v2.7.26 N1 (V01-V02): Two-process WAL handoff — Process A fails to delete
+    // stale WAL (stale flag set), reader handle closes, Process B cleans stale
+    // WAL and appends new-generation WAL entry while B's batch is STILL open,
+    // then Process A ends its batch. Process A MUST NOT delete Process B's
+    // current-generation WAL; Process B's entry MUST survive cold load!
+    // =========================================================================
+    [Fact]
+    public void V2726_N1_EndBatchScopeAfterStaleWalDeleteFailure_NeverDeletesOtherProcessCurrentGenWal()
+    {
+        using var scope = new JournalScope();
+        WriteSchema13(new List<LegacySchema13Entry277>());
+        WriteLegacyWal("U", "legacy-a1", LegacyEntry("legacy-a1", "/site/a1.php"));
+
+        if (OperatingSystem.IsWindows())
+        {
+            using (var scopeA = UploadRecoveryJournal.BeginBatchScope())
+            {
+                // Hold stale WAL open without Delete so Process A marks _walAppendBlockedByStaleWalFile = true
+                using (var walLock = new FileStream(UploadRecoveryJournal.WalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    var preA = UploadRecoveryJournal.PreflightCheckAndMigrateStrict();
+                    Assert.True(preA.IsHealthy);
+                    Assert.True(File.Exists(UploadRecoveryJournal.WalPath));
+                }
+
+                // Now simulate Process B (independent state after handle closes):
+                // Read current generation from disk, delete stale Gen=41 WAL, and write a fresh Gen=42 WAL entry!
+                long currentGen = long.Parse(File.ReadAllText(UploadRecoveryJournal.GenerationSidecarPath, Encoding.UTF8).Trim(), CultureInfo.InvariantCulture);
+                File.Delete(UploadRecoveryJournal.WalPath);
+                var processBEntry = new UploadJournalEntry
+                {
+                    Id = "process-b-entry",
+                    ResourceKey = Resource,
+                    SiteKey = $"{Resource}|0",
+                    Host = "journal.test",
+                    Port = 21,
+                    User = "user",
+                    RemotePath = "/site/from_process_b.php",
+                    State = UploadJournalState.TempUploadPending,
+                    ExpectedNewSize = 77
+                };
+                string prevH = Sha($"URJ-WAL-V1|{currentGen}");
+                string entryJson = JsonSerializer.Serialize(processBEntry, Compact);
+                string h = Sha($"{prevH}|{currentGen}|1|U|{processBEntry.Id}|{entryJson}");
+                var bWalRec = new { G = currentGen, Seq = 1, Op = "U", Id = processBEntry.Id, Entry = processBEntry, PrevH = prevH, H = h };
+                File.WriteAllText(UploadRecoveryJournal.WalPath, JsonSerializer.Serialize(bWalRec, Compact) + "\n", new UTF8Encoding(false));
+
+                // Process A ends its batch scope while Process B's current-gen WAL is still uncompacted!
+                scopeA.Dispose();
+            }
+
+            // Cold load MUST retain BOTH Process A's migrated entry AND Process B's entry!
+            var loaded = UploadRecoveryJournal.LoadForResourceStrict(Resource);
+            Assert.Equal(2, loaded.Count);
+            Assert.Contains(loaded, e => e.Id == "legacy-a1");
+            Assert.Contains(loaded, e => e.Id == "process-b-entry" && e.RemotePath == "/site/from_process_b.php");
+        }
+        else
+        {
+            // On Unix, verify EndBatchScopeStrict compacts externally-appended current-gen WAL rather than deleting it
+            using (var scopeA = UploadRecoveryJournal.BeginBatchScope())
+            {
+                var preA = UploadRecoveryJournal.PreflightCheckAndMigrateStrict();
+                Assert.True(preA.IsHealthy);
+                long currentGen = long.Parse(File.ReadAllText(UploadRecoveryJournal.GenerationSidecarPath, Encoding.UTF8).Trim(), CultureInfo.InvariantCulture);
+                var processBEntry = new UploadJournalEntry
+                {
+                    Id = "process-b-entry", ResourceKey = Resource, SiteKey = $"{Resource}|0",
+                    Host = "journal.test", Port = 21, User = "user", RemotePath = "/site/from_process_b.php",
+                    State = UploadJournalState.TempUploadPending, ExpectedNewSize = 77
+                };
+                string prevH = Sha($"URJ-WAL-V1|{currentGen}");
+                string entryJson = JsonSerializer.Serialize(processBEntry, Compact);
+                string h = Sha($"{prevH}|{currentGen}|1|U|{processBEntry.Id}|{entryJson}");
+                var bWalRec = new { G = currentGen, Seq = 1, Op = "U", Id = processBEntry.Id, Entry = processBEntry, PrevH = prevH, H = h };
+                File.WriteAllText(UploadRecoveryJournal.WalPath, JsonSerializer.Serialize(bWalRec, Compact) + "\n", new UTF8Encoding(false));
+            }
+            var loaded = UploadRecoveryJournal.LoadForResourceStrict(Resource);
+            Assert.Equal(2, loaded.Count);
+            Assert.Contains(loaded, e => e.Id == "process-b-entry");
+        }
+    }
+
+    // =========================================================================
+    // v2.7.26 N2 (V03): TryCommitReservedOldRemotePathStrict inside a batch
+    // scope MUST perform durableFlush=true (Flush(true)) BEFORE remote Rename!
+    // =========================================================================
+    [Fact]
+    public void V2726_N2_TryCommitReservedOldRemotePathStrict_InBatch_ForcesDurableFlush()
+    {
+        using var scope = new JournalScope();
+        var observedSaves = new List<(long Gen, bool DurableFlush, bool RequireDurable)>();
+        var prevHook = UploadRecoveryJournal.OnPrimarySavedForTest;
+        UploadRecoveryJournal.OnPrimarySavedForTest = (g, d, r) => observedSaves.Add((g, d, r));
+        try
+        {
+            using (UploadRecoveryJournal.BeginBatchScope())
+            {
+                var entry = new UploadJournalEntry
+                {
+                    Id = "n2-archive-entry", ResourceKey = Resource, SiteKey = $"{Resource}|0",
+                    Host = "journal.test", Port = 21, User = "user", RemotePath = "/site/app.php",
+                    TempRemotePath = "/site/._ftpdx_tmp.ftpdxtmp", OldRemotePath = "/site/._ftpdx_old.ftpdxold",
+                    State = UploadJournalState.TempUploaded, OriginalSize = 100, ExpectedNewSize = 120
+                };
+                UploadRecoveryJournal.RegisterNewStrict(entry);
+                Assert.True(UploadRecoveryJournal.TryReserveArchiveCandidatePathStrict(entry, "/site/app.php.20261228.bak"));
+                observedSaves.Clear();
+
+                bool committed = UploadRecoveryJournal.TryCommitReservedOldRemotePathStrict(entry, "/site/app.php.20261228.bak");
+                Assert.True(committed);
+                Assert.Single(observedSaves);
+                Assert.True(observedSaves[0].DurableFlush);
+                Assert.True(observedSaves[0].RequireDurable);
+                Assert.False(File.Exists(UploadRecoveryJournal.WalPath));
+            }
+        }
+        finally
+        {
+            UploadRecoveryJournal.OnPrimarySavedForTest = prevHook;
+        }
+    }
+
+    // =========================================================================
+    // v2.7.26 N3 (V05): When primary journal is healthy (preflight passes!) but
+    // recovery_journal.json.bak is blocked from overwrite, SaveDocumentStrictUnlocked
+    // MUST throw a structured NonRetryableTransferException with IoOrPermissionError!
+    // =========================================================================
+    [Fact]
+    public void V2726_N3_BlockedBackupJournalCopy_ClassifiesAsStructuredIoOrPermissionError()
+    {
+        using var scope = new JournalScope();
+        var seed = new UploadJournalEntry
+        {
+            Id = "n3-seed", ResourceKey = Resource, SiteKey = $"{Resource}|0",
+            Host = "journal.test", Port = 21, User = "user", RemotePath = "/site/seed.php",
+            State = UploadJournalState.TempUploaded, ExpectedNewSize = 10
+        };
+        UploadRecoveryJournal.RegisterNewStrict(seed);
+        Assert.True(UploadRecoveryJournal.PreflightCheckAndMigrateStrict().IsHealthy);
+
+        // Block recovery_journal.json.bak overwrite deterministically on all 3 OSes (directory at .bak path)
+        if (File.Exists(UploadRecoveryJournal.BackupJournalPath)) File.Delete(UploadRecoveryJournal.BackupJournalPath);
+        Directory.CreateDirectory(UploadRecoveryJournal.BackupJournalPath);
+
+        seed.State = UploadJournalState.ManualReviewRequired;
+        var ex = Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.UpsertStrict(seed));
+        Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, ex.JournalFailureKind);
+    }
+
+    // =========================================================================
+    // v2.7.26 N4 (V07-V09):
+    //  (1) 2 workers: worker 1 hits IsJournalFatal while worker 2 is blocked on
+    //      an open empty channel WaitToReadAsync -> worker 2 MUST wake up promptly
+    //      and NEVER start a late-arriving job after journal stop!
+    //  (2) Pre-deadline deferred items MUST NOT be falsely converted to
+    //      DeferredReverifyExpired when journal fatal stops the pool!
+    // =========================================================================
+    [Fact]
+    public async Task V2726_N4_JournalFatal_WakesIdleChannelWorker_BlocksLateJob_AndDoesNotFalseExpireDeferredItems()
+    {
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        await ch.Writer.WriteAsync(0); // job 0: defers for 30 seconds (not expired!)
+        await ch.Writer.WriteAsync(1); // job 1: triggers JournalFatal after job 0 defers and worker 2 blocks on empty channel
+
+        var job0Deferred = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int lateJobStarted = 0;
+        int falseExpiredCalls = 0;
+
+        var poolTask = AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 3,
+            fixedMaxWorkers: 2,
+            controller: null,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: async (_, slot, jobId, _) =>
+            {
+                if (jobId == 0)
+                {
+                    job0Deferred.TrySetResult();
+                    return new WorkerJobResult<object>(slot.Current, false, false, DeferForReverify: true, DeferReverifyUntilUtc: DateTime.UtcNow.AddSeconds(30));
+                }
+                if (jobId == 1)
+                {
+                    await job0Deferred.Task;
+                    await Task.Delay(40); // Let the other worker block on WaitToReadAsync on the open empty channel
+                    return new WorkerJobResult<object>(slot.Current, false, false,
+                        IsJournalFatal: true,
+                        JournalFatalMessage: "Simulated journal fatal",
+                        JournalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
+                }
+                Interlocked.Increment(ref lateJobStarted);
+                return new WorkerJobResult<object>(slot.Current, true, false);
+            },
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            maxDeferredReverifyAttemptsPerJob: 3,
+            maxPerJobDeferredWait: TimeSpan.FromSeconds(60),
+            onDeferredReverifyExpired: (_, _) => Interlocked.Increment(ref falseExpiredCalls));
+
+        // Channel is STILL OPEN (never completed) — pool MUST still terminate promptly via stopNewDispatchCts!
+        var completedTask = await Task.WhenAny(poolTask, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(poolTask, completedTask);
+        var summary = await poolTask;
+
+        // Even if a late job arrives now, it was never executed
+        await ch.Writer.WriteAsync(2);
+        Assert.True(summary.JournalFatal);
+        Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, summary.JournalFailureKind);
+        Assert.Equal(0, Volatile.Read(ref lateJobStarted));
+        Assert.Equal(0, Volatile.Read(ref falseExpiredCalls));
+    }
+
+    // =========================================================================
+    // v2.7.26 N5 (V11): When preflight succeeds, but BeginBatchScope throws
+    // (e.g. lock acquisition timeout after OnTransferBatchResetUiLogLag),
+    // UploadPathsAsync MUST NOT throw raw exception — it MUST clean up producers
+    // and return BlockedByJournal=true with ALL unsent jobs held!
+    // =========================================================================
+    [Fact]
+    public async Task V2726_N5_BeginBatchScopeFailureAfterPreflight_CleansUpAndReturnsBlockedByJournalTransferResult()
+    {
+        using var scope = new JournalScope();
+        string srcDir = Path.Combine(scope.DirectoryPath, "src_n5");
+        string srvDir = Path.Combine(scope.DirectoryPath, "srv_n5");
+        Directory.CreateDirectory(srcDir);
+        Directory.CreateDirectory(Path.Combine(srvDir, "site"));
+        var targets = new List<LocalSelectionTarget>();
+        for (int i = 0; i < 5; i++)
+        {
+            string p = Path.Combine(srcDir, $"n5_{i}.txt");
+            File.WriteAllText(p, $"N5_DATA_{i}", new UTF8Encoding(false));
+            targets.Add(new LocalSelectionTarget(p, IsDirectory: false));
+        }
+
+        var (listener, port, loop, cts) = StartMinimalLoopbackFtpServer(srvDir);
+        var prevLock = PlatformServices.CrossProcessLock;
+        try
+        {
+            var connInfo = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            await using var engine = new FtpTransferEngine();
+            var logs = new List<string>();
+            await engine.ConnectAsync(connInfo, logs.Add, cts.Token);
+
+            // Inject lock timeout ONLY after preflight has passed (when ExecuteJobsAsync calls OnTransferBatchResetUiLogLag right before BeginBatchScope!)
+            engine.OnTransferBatchResetUiLogLag = () =>
+            {
+                PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+            };
+
+            var res = await engine.UploadPathsAsync(
+                targets, "/site", maxConcurrency: 2,
+                new UploadOverwritePolicy(alwaysOverwrite: true),
+                logs.Add, (_, _, _, _, _) => { }, cts.Token);
+
+            Assert.True(res.BlockedByJournal);
+            Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, res.JournalFailureKind);
+            Assert.Equal(5, res.HeldCount);
+            Assert.Equal(5, res.CanceledCount);
+            Assert.Equal(0, res.Failed);
+            Assert.Equal(0, res.Completed);
+
+            // Restore lock & verify resume from returned Held items succeeds cleanly!
+            PlatformServices.CrossProcessLock = prevLock;
+            engine.OnTransferBatchResetUiLogLag = null;
+            var resumed = await engine.RetryFailedItemsAsync(
+                res.CanceledItems!, maxConcurrency: 2, skipSameSize: false,
+                new UploadOverwritePolicy(alwaysOverwrite: true),
+                logs.Add, (_, _, _, _, _) => { }, cts.Token,
+                remoteBaseForManifest: "/site",
+                retryOrigin: TransferRetryOrigin.ManualUserRetry);
+            Assert.False(resumed.BlockedByJournal);
+            Assert.Equal(5, resumed.Completed);
+            Assert.Equal(0, resumed.Failed);
+
+            await engine.DisconnectAsync();
+        }
+        finally
+        {
+            PlatformServices.CrossProcessLock = prevLock;
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(loop, Task.Delay(300)); } catch { }
+        }
+    }
+
+    private sealed class AlwaysTimeoutLockService : ICrossProcessLock
+    {
+        public T ExecuteWithLock<T>(string lockName, string? lockDirectory, TimeSpan timeout, string timeoutMessage, Func<T> action)
+            => throw new TimeoutException("Simulated BeginBatchScope cross-process mutex timeout");
+        public IDisposable? TryAcquireHandle(string lockName, string? lockDirectory, TimeSpan timeout)
+            => null;
+    }
+
+    // =========================================================================
+    // v2.7.26 N6 (V12-V13): Long recovery preservation spanning 3 evaluation
+    // windows + forced stabilization reset + overlapping scopes MUST exclude
+    // EVERY overlapping window and cleanly resume normal evaluation in the
+    // first completely clean window after all preservation scopes dispose!
+    // =========================================================================
+    [Fact]
+    public void V2726_N6_LongRecoveryPreservationScope_ExcludesAllOverlappingWindowsAndResumesAfterDispose()
+    {
+        double fakeSec = 0.0;
+        var mon = new TransferPerformanceMonitor("Ftp", "Upload", true, false, 100, 8, () => TimeSpan.FromSeconds(fakeSec));
+        Assert.False(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(2), 8, forceResetOnly: true, out _));
+
+        // Start 2 overlapping recovery preservation scopes
+        var scope1 = mon.BeginRecoveryPreservationScope();
+        var scope2 = mon.BeginRecoveryPreservationScope();
+        Assert.Equal(2, mon.ActiveRecoveryPreservationCount);
+
+        // Window 1 (t=0..3s) while both active -> excluded
+        mon.RecordFileCompleted(1024);
+        fakeSec = 3.0;
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(2), 8, false, out var win1));
+        Assert.True(win1.HasRetryOrRollbackInWindow);
+
+        // Forced stabilization reset while scopes still active -> MUST keep active exclusion!
+        fakeSec = 4.0;
+        Assert.False(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(2), 8, forceResetOnly: true, out _));
+
+        // Scope 1 disposes (duplicate Dispose must be idempotent!), scope 2 STILL active -> Window 2 (t=4..7s) MUST still be excluded!
+        scope1.Dispose();
+        scope1.Dispose();
+        Assert.Equal(1, mon.ActiveRecoveryPreservationCount);
+        mon.RecordFileCompleted(1024);
+        fakeSec = 7.0;
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(2), 8, false, out var win2));
+        Assert.True(win2.HasRetryOrRollbackInWindow);
+
+        // Scope 2 disposes mid-Window 3 (t=8s) -> Window 3 (t=7..10s) overlapped preservation so it MUST still be excluded!
+        fakeSec = 8.0;
+        scope2.Dispose();
+        Assert.Equal(0, mon.ActiveRecoveryPreservationCount);
+        mon.RecordFileCompleted(1024);
+        fakeSec = 10.0;
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(2), 8, false, out var win3));
+        Assert.True(win3.HasRetryOrRollbackInWindow);
+
+        // Window 4 (t=10..13s) has ZERO preservation overlap -> MUST resume clean evaluation (HasRetryOrRollbackInWindow == false)!
+        mon.RecordFileCompleted(1024);
+        fakeSec = 13.0;
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(2), 8, false, out var win4));
+        Assert.False(win4.HasRetryOrRollbackInWindow);
+    }
+
     private static (TcpListener Listener, int Port, Task Loop, CancellationTokenSource Cts) StartMinimalLoopbackFtpServer(
         string serverRoot, Action<string, string>? onCmd = null)
     {

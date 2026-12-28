@@ -1689,6 +1689,19 @@ public sealed class AutoTurboConcurrencyController
         int journalFatalKindInt = 0;
         string? journalFatalMessage = null;
         bool replacementLimitReached = false;
+        // v2.7.26 (N4): 認証失敗・セキュリティ拒否・共通ジャーナル障害の発生時に、
+        // 空チャネル待機・スロットル待機・遅延待機中の全ワーカーを即座に起床させ新規ジョブ投入を停止する専用トークン。
+        // 既にリモート変更へ入った処理 (processJobAsync へ渡す ct) とは分離する。
+        using var stopNewDispatchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var dispatchCt = stopNewDispatchCts.Token;
+        bool IsFatalStopSignaled()
+            => Volatile.Read(ref authFailedFlag) != 0 ||
+               Volatile.Read(ref securityRejectedFlag) != 0 ||
+               Volatile.Read(ref journalFatalFlag) != 0;
+        void SignalStopNewDispatch()
+        {
+            try { stopNewDispatchCts.Cancel(); } catch { }
+        }
         string? authFailureMessage = null;
         string? securityRejectedMessage = null;
         string? unexpectedExceptionMessage = null;
@@ -1996,6 +2009,7 @@ public sealed class AutoTurboConcurrencyController
                         Interlocked.CompareExchange(ref authFailureMessage, connectRes.ErrorMessage ?? "認証に失敗しました。", null);
                         if (Interlocked.Exchange(ref authFailedFlag, 1) == 0)
                         {
+                            SignalStopNewDispatch();
                             onAuthFatal?.Invoke(connectRes.ErrorMessage ?? "認証に失敗しました。");
                         }
                         return;
@@ -2005,6 +2019,7 @@ public sealed class AutoTurboConcurrencyController
                         Interlocked.CompareExchange(ref securityRejectedMessage, connectRes.ErrorMessage ?? "セキュリティ検証により接続が拒否されました。", null);
                         if (Interlocked.Exchange(ref securityRejectedFlag, 1) == 0)
                         {
+                            SignalStopNewDispatch();
                             onSecurityRejected?.Invoke(connectRes.ErrorMessage ?? "セキュリティ検証により接続が拒否されました。");
                         }
                         return;
@@ -2018,7 +2033,7 @@ public sealed class AutoTurboConcurrencyController
                         controller != null &&
                         !ct.IsCancellationRequested &&
                         Volatile.Read(ref authFailedFlag) == 0 &&
-                        Volatile.Read(ref securityRejectedFlag) == 0 && Volatile.Read(ref journalFatalFlag) == 0 && Volatile.Read(ref journalFatalFlag) == 0)
+                        Volatile.Read(ref securityRejectedFlag) == 0 && Volatile.Read(ref journalFatalFlag) == 0)
                     {
                         lock (poolLock)
                         {
@@ -2042,9 +2057,9 @@ public sealed class AutoTurboConcurrencyController
                     if (nowAct <= prevMax) break;
                 } while (Interlocked.CompareExchange(ref maxConcurrentActive, nowAct, prevMax) != prevMax);
 
-                while (!ct.IsCancellationRequested)
+                while (!dispatchCt.IsCancellationRequested)
                 {
-                    if (Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0 || Volatile.Read(ref journalFatalFlag) != 0)
+                    if (IsFatalStopSignaled())
                         break;
                     if (controller != null && controller.TryRetireIfExcessWorker(wid))
                         break;
@@ -2053,7 +2068,18 @@ public sealed class AutoTurboConcurrencyController
                     TryPromoteDueDeferred();
                     if (!requeue.TryDequeue(out job!))
                     {
-                        if (!await jobReader.WaitToReadAsync(ct))
+                        bool canRead;
+                        try
+                        {
+                            canRead = await jobReader.WaitToReadAsync(dispatchCt);
+                        }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested && IsFatalStopSignaled())
+                        {
+                            break;
+                        }
+                        if (IsFatalStopSignaled())
+                            break;
+                        if (!canRead)
                         {
                             TryPromoteDueDeferred();
                             if (!requeue.TryDequeue(out job!))
@@ -2068,10 +2094,33 @@ public sealed class AutoTurboConcurrencyController
                         }
                     }
 
+                    if (IsFatalStopSignaled() || dispatchCt.IsCancellationRequested)
+                    {
+                        requeue.Enqueue(job);
+                        break;
+                    }
+
                     Interlocked.Decrement(ref remainingJobs);
                     if (waitIfGloballyThrottledAsync != null)
                     {
-                        await waitIfGloballyThrottledAsync(ct);
+                        try
+                        {
+                            await waitIfGloballyThrottledAsync(dispatchCt);
+                        }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested && IsFatalStopSignaled())
+                        {
+                            requeue.Enqueue(job);
+                            Interlocked.Increment(ref remainingJobs);
+                            break;
+                        }
+                    }
+
+                    // v2.7.26 (N4): 待機解除直後・processJobAsync 投入直前にも共通停止を再確認し、停止後の新規ジョブ開始を完全遮断する
+                    if (IsFatalStopSignaled() || dispatchCt.IsCancellationRequested)
+                    {
+                        requeue.Enqueue(job);
+                        Interlocked.Increment(ref remainingJobs);
+                        break;
                     }
 
                     runtimeCounters?.MarkJobStarted(wid);
@@ -2115,6 +2164,7 @@ public sealed class AutoTurboConcurrencyController
                         Interlocked.CompareExchange(ref authFailureMessage, jobRes.AuthFatalMessage ?? "認証エラー(530)を検知しました。", null);
                         if (Interlocked.Exchange(ref authFailedFlag, 1) == 0)
                         {
+                            SignalStopNewDispatch();
                             onAuthFatal?.Invoke(jobRes.AuthFatalMessage ?? "認証エラー(530)を検知しました。");
                         }
                         break;
@@ -2125,6 +2175,7 @@ public sealed class AutoTurboConcurrencyController
                         Interlocked.CompareExchange(ref securityRejectedMessage, jobRes.SecurityRejectedMessage ?? "セキュリティ検証により接続が拒否されました。", null);
                         if (Interlocked.Exchange(ref securityRejectedFlag, 1) == 0)
                         {
+                            SignalStopNewDispatch();
                             onSecurityRejected?.Invoke(jobRes.SecurityRejectedMessage ?? "セキュリティ検証により接続が拒否されました。");
                         }
                         break;
@@ -2136,6 +2187,7 @@ public sealed class AutoTurboConcurrencyController
                         if (Interlocked.Exchange(ref journalFatalFlag, 1) == 0)
                         {
                             Volatile.Write(ref journalFatalKindInt, (int)jobRes.JournalFailureKind);
+                            SignalStopNewDispatch();
                             onJournalFatal?.Invoke(jobRes.JournalFailureKind, jobRes.JournalFatalMessage ?? "復旧ジャーナルの共通障害により新規転送を保留しました。");
                         }
                         break;
@@ -2232,9 +2284,21 @@ public sealed class AutoTurboConcurrencyController
                         {
                             int countBefore = deferredItems.Count;
                             DateTime nowUtc = nowUtcFn();
-                            if (ct.IsCancellationRequested ||
+                            if (Volatile.Read(ref journalFatalFlag) != 0)
+                            {
+                                // v2.7.26 (N4): 共通ジャーナル障害による停止時は、期限前の遅延再検証項目を
+                                // 「期限超過失敗 (DeferredReverifyExpired)」へ誤変換せず、Pending のまま
+                                // 呼び出し元の共通保留回収 (Held / 結果要確認) へ引き継ぐ。
+                                int heldDeferredCount = deferredItems.Count;
+                                deferredItems.Clear();
+                                deferredInQueueKeys.Clear();
+                                Interlocked.Add(ref remainingJobs, -heldDeferredCount);
+                                abortDeferredDrain = true;
+                                deferredCountAfterIdleDrain = 0;
+                            }
+                            else if (ct.IsCancellationRequested ||
                                 Volatile.Read(ref authFailedFlag) != 0 ||
-                                Volatile.Read(ref securityRejectedFlag) != 0 || Volatile.Read(ref journalFatalFlag) != 0)
+                                Volatile.Read(ref securityRejectedFlag) != 0)
                             {
                                 expiredBatch = deferredItems.Select(x => (x.Job, x.Attempts)).ToList();
                                 deferredItems.Clear();
@@ -2281,7 +2345,7 @@ public sealed class AutoTurboConcurrencyController
                         }
                         if (waitSpan > TimeSpan.FromSeconds(1)) waitSpan = TimeSpan.FromSeconds(1);
                         if (waitSpan < TimeSpan.FromMilliseconds(10)) waitSpan = TimeSpan.FromMilliseconds(10);
-                        batchToAwait = new List<Task> { Task.Delay(waitSpan, ct) };
+                        batchToAwait = new List<Task> { Task.Delay(waitSpan, dispatchCt) };
                     }
                     else
                     {

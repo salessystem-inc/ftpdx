@@ -1,3 +1,20 @@
+## [2.7.26] - 2026-12-28
+
+### v2.7.25 徹底レビュー全 6 件（N1〜N6 P2×6）完全修正＆結合テスト拡充
+- **N1 (P2) 複数起動時の古いローカルフラグによる他プロセス現世代 WAL 誤削除を根絶 (`UploadRecoveryJournal.cs`)**:
+  - `EndBatchScopeStrict` で `_walAppendBlockedByStaleWalFile` だけを根拠に同名 WAL を削除する分岐を廃止。排他ロック内で必ずキャッシュを破棄して最新主ファイル＋WAL を再読込し、他プロセスが追記した現世代 WAL があれば主ファイルへ統合保存してから整理する構造へ修正。
+- **N2 (P2) サーバー旧ファイル退避 (Rename) 前のディスク同期保存 (`Flush(true)`) を保証 (`UploadRecoveryJournal.cs`)**:
+  - `SaveDocumentStrictUnlocked` に `requireDurableFlush` を追加し、`TryCommitReservedOldRemotePathStrict` から `forceCompactWal: true, requireDurableFlush: true` を明示指定して、サイズ不変の通常バッチ経路でも `RenameAsync(MAIN, OLD)` より前に主ファイル・世代サイドカーを必ずディスク同期。
+- **N3 (P2) `.bak` コピー・ディレクトリ準備・排他ロック取得の例外を構造化共通障害へ統一分類 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - `ExecuteWithLock` の `TimeoutException`・生 `IOException`/`UnauthorizedAccessException` および `SaveDocumentStrictUnlocked` のディレクトリ準備・`.bak` コピー失敗を `JournalLoadFailureKind.IoOrPermissionError` へ分類。`ExecuteSafeUploadCoreAsync` の `finally` 内 `ReleaseClaimStrict` 失敗で主原因が上書きされないよう保護。
+- **N4 (P2) 共通停止時の待機ワーカー即時起床・後着ジョブ抑止・期限前遅延項目の誤分類解消 (`TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - `RunManagedWorkerPoolWithSlotAsync` に専用 `stopNewDispatchCts` を導入し、認証失敗・セキュリティ拒否・共通ジャーナル障害で空チャネル待機・スロットル待機・アイドル待機およびプロデューサー (`pipelineProducerCts`) を即時起床。`await` 復帰直後の再確認で停止後の新規ジョブ開始を遮断し、共通ジャーナル停止時の遅延再検証項目を `DeferredReverifyExpired` 失敗ではなく共通保留 (`Held`) へ正しく回収。
+- **N5 (P2) `BeginBatchScope` 取得失敗時の後始末＆保留結果返却を保証 (`FtpTransferEngine.cs`)**:
+  - `UploadRecoveryJournal.BeginBatchScope`・`DownloadPathOwnershipMap.BeginBatchCommitScope` を `try/finally` 保護範囲内へ移設し、ロック取得失敗時もプロデューサー・ハートビート・共有接続を確実回収して `TransferResult(BlockedByJournal: true, HeldCount: N, CanceledItems: all)` を返却。
+- **N6 (P2) 複数評価区間にまたがる長い復旧保全の完全除外 (`TransferPerformanceMonitor.cs` / `FtpTransferEngine.cs`)**:
+  - 進行中カウンタ付き `BeginRecoveryPreservationScope()` を導入し、ウィンドウリセットや強制 stabilization リセットを跨ぐ長時間保全の全重複区間を除外、全保全終了後の最初の完全正常区間から Auto-Turbo 比較を再開。
+- **回帰・統合テスト拡充（Core 1,011 → 1,017 件）**: `Schema13UpgradeCompatibilityTests.cs` に N1〜N6 の 6 結合・障害注入テストを追加。
+
 ## [2.7.25] - 2026-12-28
 
 ### `V2723_Perf` テストのウィンドウ基準初期化修正（Core 1,011 件全合格対応・本番コード非変更）
