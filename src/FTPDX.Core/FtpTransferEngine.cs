@@ -5873,6 +5873,45 @@ public class FtpTransferEngine : IAsyncDisposable
         return AutoRecovery3BackgroundCoordinator.BuildScopedKey(sessionId, BuildResourceKey(info), canonical);
     }
     private static readonly SemaphoreSlim _freshSwapProbeGate = new(2, 2);
+    // v2.7.19 (N1): 期限切れ／取消された未完了 fresh 接続の同時残存上限および有界強制破棄管理
+    private const int MaxActiveAbandonedFreshProbes = 4;
+    private static int _activeAbandonedFreshProbeCount;
+    internal static int ActiveAbandonedFreshProbeCount => Volatile.Read(ref _activeAbandonedFreshProbeCount);
+    internal static TimeSpan AbandonedFreshProbeForceDisposeTimeoutForTest { get; set; } = TimeSpan.FromSeconds(30);
+    private static readonly ConcurrentDictionary<IRemoteStorageClient, byte> _quarantinedStandaloneClients = new();
+
+    internal static void QuarantineStandaloneClientBounded(
+        IRemoteStorageClient? client,
+        Task? pendingOperation,
+        Action<IRemoteStorageClient>? onDisposed = null,
+        TimeSpan? maxWaitBeforeForceDispose = null,
+        bool countAsAbandonedFresh = false)
+    {
+        if (client == null) return;
+        if (!_quarantinedStandaloneClients.TryAdd(client, 1)) return;
+        if (countAsAbandonedFresh) Interlocked.Increment(ref _activeAbandonedFreshProbeCount);
+        TimeSpan waitCap = maxWaitBeforeForceDispose ?? AbandonedFreshProbeForceDisposeTimeoutForTest;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var op = pendingOperation ?? Task.CompletedTask;
+                if (!op.IsCompleted && waitCap > TimeSpan.Zero)
+                {
+                    await Task.WhenAny(op, Task.Delay(waitCap)).ConfigureAwait(false);
+                }
+                else
+                {
+                    await op.ConfigureAwait(false);
+                }
+            }
+            catch { }
+            try { await client.DisposeAsync().ConfigureAwait(false); } catch { }
+            _quarantinedStandaloneClients.TryRemove(client, out _);
+            if (countAsAbandonedFresh) Interlocked.Decrement(ref _activeAbandonedFreshProbeCount);
+            try { onDisposed?.Invoke(client); } catch { }
+        });
+    }
 
     /// <summary>
     /// v2.6.10 (P1-01): グローバル復旧モードとブックマーク単位の転送モード (StrictSafe) を統合した実効復旧モード。
@@ -5938,6 +5977,8 @@ public class FtpTransferEngine : IAsyncDisposable
     public bool IsConnected => _browseClient?.IsConnected == true;
     public FtpConnectionInfo? ActiveConnectionInfo => _connInfo;
     public string ActiveSessionId => _activeSessionId;
+    internal IRemoteStorageClient? ActiveBrowseClientForTest => _browseClient;
+    internal void SetBrowseClientForTest(IRemoteStorageClient? client) => _browseClient = client;
     public string ActiveSiteKey => _connInfo == null ? "" : BuildSiteKey(_connInfo);
     public string ActiveResourceKey => _connInfo == null ? "" : BuildResourceKey(_connInfo);
     public string ActiveConnectionDisplay => _connInfo == null
@@ -7767,19 +7808,12 @@ public class FtpTransferEngine : IAsyncDisposable
             if (!connectRecSummary.FatalAuthFailed && !connectRecSummary.FatalSecurityRejected &&
                 CapabilityProbeCleanupStore.LoadForSite(BuildSiteKey(info)).Count > 0)
             {
-                await _browseLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (_browseClient != null && _browseClient.IsConnected)
-                    {
-                        await DrainPendingCapabilityProbeCleanupAsync(_browseClient, info, log, ct, totalBudget: TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-                    }
+                    await DrainCapabilityProbeCleanupOnBrowseClientAsync(info, log, ct, totalBudget: TimeSpan.FromSeconds(3)).ConfigureAwait(false);
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch { }
-                finally
-                {
-                    _browseLock.Release();
-                }
             }
 
             if (connectRecSummary.FatalAuthFailed || connectRecSummary.FatalSecurityRejected)
@@ -25352,10 +25386,62 @@ public class FtpTransferEngine : IAsyncDisposable
     internal static IReadOnlyList<string> GetPendingCapabilityProbeCleanupPaths(string siteKey)
         => CapabilityProbeCleanupStore.LoadForSite(siteKey).Select(t => t.RemotePath).ToArray();
 
+    internal sealed record CapabilityProbeCleanupDrainResult(
+        int CleanedCount,
+        bool ClientRequiresQuarantine,
+        Task? AbandonedPendingTask = null,
+        string? AbandonedCanonicalPath = null);
+
     /// <summary>
-    /// v2.7.16 (F7): 永続化された能力プローブ残置一時ファイル (._ftpdx_cap_*.ftpdxtmp) を
-    /// 健全な接続から低優先度・上限付きで安全に回収する本番リクレイマー。
+    /// v2.7.19 (N2): _browseLock 配下で _browseClient を使って残置能力プローブ一時ファイルを回収し、
+    /// 非協調タイムアウトやユーザー取消で未完了通信が残った場合は _browseClient を即座に切り離して
+    /// 有界隔離へ移管する（後続の browse 操作へ未完了接続を絶対に戻さない）。
     /// </summary>
+    internal async Task<CapabilityProbeCleanupDrainResult> DrainCapabilityProbeCleanupOnBrowseClientAsync(
+        FtpConnectionInfo info,
+        Action<string> log,
+        CancellationToken ct,
+        TimeSpan? totalBudget = null,
+        bool ignoreBackoff = false)
+    {
+        await _browseLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var activeBrowse = _browseClient;
+            if (activeBrowse == null || !activeBrowse.IsConnected)
+                return new CapabilityProbeCleanupDrainResult(0, false);
+
+            void DetachAndQuarantineBrowseLocked(IRemoteStorageClient qCli, Task? pendingTask)
+            {
+                if (ReferenceEquals(_browseClient, qCli))
+                {
+                    _browseClient = null;
+                }
+                QuarantineStandaloneClientBounded(qCli, pendingTask);
+            }
+
+            var res = await DrainPendingCapabilityProbeCleanupDetailedAsync(
+                activeBrowse,
+                info,
+                log,
+                ct,
+                totalBudget: totalBudget ?? TimeSpan.FromSeconds(3),
+                isPathInFlight: null,
+                ignoreBackoff: ignoreBackoff,
+                onClientNeedsQuarantine: DetachAndQuarantineBrowseLocked).ConfigureAwait(false);
+
+            if (res.ClientRequiresQuarantine)
+            {
+                DetachAndQuarantineBrowseLocked(activeBrowse, res.AbandonedPendingTask);
+            }
+            return res;
+        }
+        finally
+        {
+            _browseLock.Release();
+        }
+    }
+
     internal static async Task<int> DrainPendingCapabilityProbeCleanupAsync(
         IRemoteStorageClient healthyClient,
         FtpConnectionInfo connInfo,
@@ -25363,23 +25449,73 @@ public class FtpTransferEngine : IAsyncDisposable
         CancellationToken ct,
         TimeSpan? totalBudget = null,
         Func<string, bool>? isPathInFlight = null,
-        bool ignoreBackoff = false)
+        bool ignoreBackoff = false,
+        Action<IRemoteStorageClient, Task?>? onClientNeedsQuarantine = null)
+        => (await DrainPendingCapabilityProbeCleanupDetailedAsync(
+            healthyClient, connInfo, log, ct, totalBudget, isPathInFlight, ignoreBackoff, onClientNeedsQuarantine).ConfigureAwait(false)).CleanedCount;
+
+    /// <summary>
+    /// v2.7.19 (N2 / N3 / N4 / N5): 永続化された能力プローブ残置一時ファイル (._ftpdx_cap_*.ftpdxtmp) を
+    /// 健全な接続から低優先度・上限付きで安全に回収する本番リクレイマー。
+    /// ・N2: 非協調タイムアウト／ユーザー取消時は onAbandonedPendingTask で即座に隔離通知し、同 client への後続呼出を停止。
+    /// ・N3: _inFlightPathGuard を (BuildResourceKey(connInfo), canonicalPath) で厳密スコープ照合・登録。
+    /// ・N4: PathFormatVersion==2 の正規パスは TryToVirtualRemotePath でクライアント境界変換し、旧 v2.7.18 仮想パス形式は安全移行。
+    /// ・N5: 1 回の回収パスは MaxTicketsPerDrainPass 件・totalBudget 内に収めつつ、永続台帳の未回収記録は一切破棄しない。
+    /// </summary>
+    internal static async Task<CapabilityProbeCleanupDrainResult> DrainPendingCapabilityProbeCleanupDetailedAsync(
+        IRemoteStorageClient healthyClient,
+        FtpConnectionInfo connInfo,
+        Action<string> log,
+        CancellationToken ct,
+        TimeSpan? totalBudget = null,
+        Func<string, bool>? isPathInFlight = null,
+        bool ignoreBackoff = false,
+        Action<IRemoteStorageClient, Task?>? onClientNeedsQuarantine = null)
     {
-        if (healthyClient == null || !healthyClient.IsConnected) return 0;
+        if (healthyClient == null || !healthyClient.IsConnected)
+            return new CapabilityProbeCleanupDrainResult(0, false);
         string siteKey = BuildSiteKey(connInfo);
-        var tickets = CapabilityProbeCleanupStore.LoadForSite(siteKey);
-        if (tickets.Count == 0) return 0;
+        string resourceKey = BuildResourceKey(connInfo);
+        if (!CapabilityProbeCleanupStore.TryLoadForSite(siteKey, out var tickets, out string loadErr))
+        {
+            log($"[Auto-Recovery 3.0 能力プローブ回収台帳警告] 回収台帳の読込に失敗したため今回パスの回収を保留しました（台帳保護）: {loadErr}");
+            return new CapabilityProbeCleanupDrainResult(0, false);
+        }
+        if (tickets.Count == 0)
+            return new CapabilityProbeCleanupDrainResult(0, false);
 
         var sw = Stopwatch.StartNew();
         TimeSpan budget = totalBudget ?? TimeSpan.FromSeconds(3);
         int cleanedCount = 0;
+        int processedInPass = 0;
+        bool clientBroken = false;
+        Task? abandonedTask = null;
+        string? abandonedCanon = null;
+        int quarantineNotified = 0;
+
+        void NotifyBrokenClientOnce(string canonPath, Task? pTask)
+        {
+            clientBroken = true;
+            abandonedTask = pTask ?? abandonedTask;
+            abandonedCanon = canonPath;
+            if (!string.IsNullOrWhiteSpace(canonPath) && pTask != null)
+            {
+                _inFlightPathGuard.RegisterAbandonedPathOperation(resourceKey, canonPath, pTask);
+            }
+            if (Interlocked.Exchange(ref quarantineNotified, 1) == 0)
+            {
+                onClientNeedsQuarantine?.Invoke(healthyClient, pTask);
+            }
+        }
 
         foreach (var ticket in tickets)
         {
-            if (ct.IsCancellationRequested || sw.Elapsed >= budget) break;
+            if (clientBroken || ct.IsCancellationRequested || sw.Elapsed >= budget) break;
+            if (processedInPass >= CapabilityProbeCleanupStore.MaxTicketsPerDrainPass) break;
+
             if (!CapabilityProbeCleanupStore.IsValidCapabilityProbeTempPath(ticket.RemotePath))
             {
-                CapabilityProbeCleanupStore.RemoveTicket(siteKey, ticket.RemotePath);
+                CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticket.RemotePath);
                 continue;
             }
             if (!ignoreBackoff && !string.IsNullOrWhiteSpace(ticket.NextRetryAfterUtc) &&
@@ -25388,8 +25524,35 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 continue;
             }
-            if ((isPathInFlight != null && isPathInFlight(ticket.RemotePath)) ||
-                _inFlightPathGuard.IsPathQuarantined(ticket.RemotePath))
+
+            // v2.7.19 (N4): PathFormatVersion に基づき正規パスとクライアント仮想パスを曖昧さゼロで確定する。
+            string ticketStoredPath = ticket.RemotePath;
+            string canonicalPath;
+            string clientPath;
+            if (ticket.PathFormatVersion < CapabilityProbeCleanupTicket.CanonicalPathFormatVersion)
+            {
+                // 旧 v2.7.16〜v2.7.18 形式: 仮想パスがそのまま保存されている
+                string validatedVirtual = ValidateExactRemotePath(ticketStoredPath);
+                canonicalPath = ToCanonicalRemotePath(connInfo, validatedVirtual);
+                clientPath = validatedVirtual;
+                if (CapabilityProbeCleanupStore.TryMigrateTicketPathToCanonical(siteKey, ticketStoredPath, canonicalPath, out _))
+                {
+                    ticketStoredPath = canonicalPath;
+                }
+            }
+            else
+            {
+                canonicalPath = ValidateExactRemotePath(ticketStoredPath);
+                if (!TryToVirtualRemotePath(connInfo, canonicalPath, out clientPath))
+                {
+                    // 現在の接続スコープ外の正規パスは誤って削除・解除せず保留する
+                    CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticketStoredPath);
+                    continue;
+                }
+            }
+
+            if ((isPathInFlight != null && (isPathInFlight(canonicalPath) || isPathInFlight(clientPath))) ||
+                _inFlightPathGuard.IsPathQuarantined(resourceKey, canonicalPath))
             {
                 continue;
             }
@@ -25397,27 +25560,38 @@ public class FtpTransferEngine : IAsyncDisposable
             TimeSpan rem = budget - sw.Elapsed;
             if (rem <= TimeSpan.FromMilliseconds(100)) break;
             TimeSpan opTimeout = rem < TimeSpan.FromSeconds(2) ? rem : TimeSpan.FromSeconds(2);
+            processedInPass++;
             try
             {
-                string clientPath = ResolveClientPathOrThrow(connInfo, ticket.RemotePath);
                 var exExec = await BoundedStageTimeoutExecutor.ExecuteAsync(
                     t => healthyClient.CheckFileExistsThreeStateAsync(
                         clientPath, isManagedInternalTempFile: true, parentDirGuaranteedAccessible: false, allowSharedParentListing: false, ct: t),
-                    opTimeout, ct).ConfigureAwait(false);
+                    opTimeout, ct,
+                    onAbandonedPendingTask: pTask =>
+                    {
+                        CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticketStoredPath);
+                        NotifyBrokenClientOnce(canonicalPath, pTask);
+                    }).ConfigureAwait(false);
+                if (exExec.TimedOutNonCooperatively)
+                {
+                    CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticketStoredPath);
+                    NotifyBrokenClientOnce(canonicalPath, exExec.PendingTask);
+                    break;
+                }
                 if (!exExec.Completed)
                 {
-                    CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticket.RemotePath);
+                    CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticketStoredPath);
                     continue;
                 }
                 if (exExec.Value == RemoteFileExistence.NotFound)
                 {
-                    CapabilityProbeCleanupStore.RemoveTicket(siteKey, ticket.RemotePath);
+                    CapabilityProbeCleanupStore.RemoveTicket(siteKey, ticketStoredPath);
                     cleanedCount++;
                     continue;
                 }
                 if (exExec.Value == RemoteFileExistence.DirectoryConflict)
                 {
-                    CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticket.RemotePath, heldDirectoryConflict: true);
+                    CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticketStoredPath, heldDirectoryConflict: true);
                     continue;
                 }
                 if (exExec.Value == RemoteFileExistence.Exists)
@@ -25427,34 +25601,45 @@ public class FtpTransferEngine : IAsyncDisposable
                     var delExec = await BoundedStageTimeoutExecutor.ExecuteAsync(
                         async t => { await healthyClient.DeleteFileAsync(clientPath, t).ConfigureAwait(false); return true; },
                         remDel < TimeSpan.FromSeconds(2) ? remDel : TimeSpan.FromSeconds(2),
-                        ct).ConfigureAwait(false);
+                        ct,
+                        onAbandonedPendingTask: pTask =>
+                        {
+                            CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticketStoredPath);
+                            NotifyBrokenClientOnce(canonicalPath, pTask);
+                        }).ConfigureAwait(false);
+                    if (delExec.TimedOutNonCooperatively)
+                    {
+                        CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticketStoredPath);
+                        NotifyBrokenClientOnce(canonicalPath, delExec.PendingTask);
+                        break;
+                    }
                     if (delExec.Completed && delExec.Value)
                     {
-                        CapabilityProbeCleanupStore.RemoveTicket(siteKey, ticket.RemotePath);
+                        CapabilityProbeCleanupStore.RemoveTicket(siteKey, ticketStoredPath);
                         cleanedCount++;
-                        log($"[Auto-Recovery 3.0 能力プローブ残置回収] 一時ファイルを安全回収しました: {ticket.RemotePath}");
+                        log($"[Auto-Recovery 3.0 能力プローブ残置回収] 一時ファイルを安全回収しました: {canonicalPath}");
                     }
                     else
                     {
-                        CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticket.RemotePath);
+                        CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticketStoredPath);
                     }
                 }
                 else
                 {
-                    CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticket.RemotePath);
+                    CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticketStoredPath);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                break;
+                throw;
             }
             catch (Exception ex)
             {
                 if (IsSessionFatalAuthOrSecurityException(ex)) break;
-                CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticket.RemotePath);
+                CapabilityProbeCleanupStore.RecordRetryBackoff(siteKey, ticketStoredPath);
             }
         }
-        return cleanedCount;
+        return new CapabilityProbeCleanupDrainResult(cleanedCount, clientBroken, abandonedTask, abandonedCanon);
     }
 
     internal static Task<DirectOverwriteRenameCapabilityState> ProbeDirectOverwriteRenameCapabilityOnceAsync(
@@ -25470,6 +25655,7 @@ public class FtpTransferEngine : IAsyncDisposable
         if (connInfo.Encryption.IsS3())
             return Task.FromResult(DirectOverwriteRenameCapabilityState.ConfirmedSupported);
         string siteKey = BuildSiteKey(connInfo);
+        string resourceKey = BuildResourceKey(connInfo);
         var capCache = cacheOverride ?? _directOverwriteCapabilityCache;
         TimeSpan effectiveTotalBudget = totalProbeBudget ?? TimeSpan.FromSeconds(6);
         return capCache.GetOrProbeOnceAsync(
@@ -25481,6 +25667,10 @@ public class FtpTransferEngine : IAsyncDisposable
                 string tokenId = Guid.NewGuid().ToString("N")[..12];
                 string tmpA = $"{prefix}/._ftpdx_cap_a_{tokenId}.ftpdxtmp";
                 string tmpB = $"{prefix}/._ftpdx_cap_b_{tokenId}.ftpdxtmp";
+                // v2.7.19 (N4): チケット・ガードは必ず正規パス (ToCanonicalRemotePath) へ統一し、
+                // クライアント API 呼び出しのみ仮想パス (tmpA / tmpB) を渡す！
+                string canonTmpA = ToCanonicalRemotePath(connInfo, tmpA);
+                string canonTmpB = ToCanonicalRemotePath(connInfo, tmpB);
                 string localTmpA = Path.Combine(Path.GetTempPath(), $"ftpdx_cap_a_{tokenId}.tmp");
                 string localTmpB = Path.Combine(Path.GetTempPath(), $"ftpdx_cap_b_{tokenId}.tmp");
                 var totalBudgetSw = Stopwatch.StartNew();
@@ -25495,12 +25685,12 @@ public class FtpTransferEngine : IAsyncDisposable
                     return rem > TimeSpan.Zero ? rem : TimeSpan.Zero;
                 }
 
-                void QuarantineOnce(Task? pendingTask, string? blockedPath = null)
+                void QuarantineOnce(Task? pendingTask, string? blockedCanonPath = null)
                 {
                     clientBrokenDuringProbe = true;
-                    if (!string.IsNullOrWhiteSpace(blockedPath) && pendingTask != null)
+                    if (!string.IsNullOrWhiteSpace(blockedCanonPath) && pendingTask != null)
                     {
-                        _inFlightPathGuard.RegisterAbandonedPathOperation(blockedPath, pendingTask);
+                        _inFlightPathGuard.RegisterAbandonedPathOperation(resourceKey, blockedCanonPath, pendingTask);
                     }
                     if (Interlocked.Exchange(ref quarantineNotified, 1) == 0)
                     {
@@ -25508,10 +25698,15 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                 }
 
-                void PersistCleanupTicket(string path)
-                {
-                    CapabilityProbeCleanupStore.RegisterTicket(siteKey, path, tokenId);
-                }
+                bool TryPersistCleanupTicket(string canonPath, bool enforceSiteCap)
+                    => CapabilityProbeCleanupStore.TryRegisterTicket(
+                        siteKey,
+                        canonPath,
+                        tokenId,
+                        out _,
+                        out _,
+                        pathFormatVersion: CapabilityProbeCleanupTicket.CanonicalPathFormatVersion,
+                        enforceNewProbeSiteCap: enforceSiteCap);
 
                 try
                 {
@@ -25520,15 +25715,17 @@ public class FtpTransferEngine : IAsyncDisposable
 
                     TimeSpan remA = RemainingBudget();
                     if (remA <= TimeSpan.FromMilliseconds(30)) return DirectOverwriteRenameCapabilityState.Unknown;
-                    PersistCleanupTicket(tmpA);
+                    // v2.7.19 (N5): 永続台帳への登録に失敗した場合は未記録 TEMP を作成せず安全に Unknown（通常二段階方式）へフォールバック！
+                    if (!TryPersistCleanupTicket(canonTmpA, enforceSiteCap: true))
+                        return DirectOverwriteRenameCapabilityState.Unknown;
                     tmpACreatedOrStarted = true;
                     var execA = await BoundedStageTimeoutExecutor.ExecuteAsync(
                         t => client.UploadTempFileFastAsync(localTmpA, tmpA, createRemoteDir: false, null, t),
                         remA, tok,
-                        onAbandonedPendingTask: pTask => QuarantineOnce(pTask, tmpA)).ConfigureAwait(false);
+                        onAbandonedPendingTask: pTask => QuarantineOnce(pTask, canonTmpA)).ConfigureAwait(false);
                     if (execA.TimedOutNonCooperatively)
                     {
-                        QuarantineOnce(execA.PendingTask, tmpA);
+                        QuarantineOnce(execA.PendingTask, canonTmpA);
                         return DirectOverwriteRenameCapabilityState.Unknown;
                     }
                     if (!execA.Completed)
@@ -25541,15 +25738,16 @@ public class FtpTransferEngine : IAsyncDisposable
 
                     TimeSpan remB = RemainingBudget();
                     if (remB <= TimeSpan.FromMilliseconds(30)) return DirectOverwriteRenameCapabilityState.Unknown;
-                    PersistCleanupTicket(tmpB);
+                    if (!TryPersistCleanupTicket(canonTmpB, enforceSiteCap: true))
+                        return DirectOverwriteRenameCapabilityState.Unknown;
                     tmpBCreatedOrStarted = true;
                     var execB = await BoundedStageTimeoutExecutor.ExecuteAsync(
                         t => client.UploadTempFileFastAsync(localTmpB, tmpB, createRemoteDir: false, null, t),
                         remB, tok,
-                        onAbandonedPendingTask: pTask => QuarantineOnce(pTask, tmpB)).ConfigureAwait(false);
+                        onAbandonedPendingTask: pTask => QuarantineOnce(pTask, canonTmpB)).ConfigureAwait(false);
                     if (execB.TimedOutNonCooperatively)
                     {
-                        QuarantineOnce(execB.PendingTask, tmpB);
+                        QuarantineOnce(execB.PendingTask, canonTmpB);
                         return DirectOverwriteRenameCapabilityState.Unknown;
                     }
                     if (!execB.Completed)
@@ -25565,10 +25763,10 @@ public class FtpTransferEngine : IAsyncDisposable
                     var execRen = await BoundedStageTimeoutExecutor.ExecuteAsync(
                         async t => { await client.RenameAsync(tmpA, tmpB, t, isDirectory: false).ConfigureAwait(false); return true; },
                         remRen, tok,
-                        onAbandonedPendingTask: pTask => QuarantineOnce(pTask, tmpB)).ConfigureAwait(false);
+                        onAbandonedPendingTask: pTask => QuarantineOnce(pTask, canonTmpB)).ConfigureAwait(false);
                     if (execRen.TimedOutNonCooperatively)
                     {
-                        QuarantineOnce(execRen.PendingTask, tmpB);
+                        QuarantineOnce(execRen.PendingTask, canonTmpB);
                         return DirectOverwriteRenameCapabilityState.Unknown;
                     }
                     if (execRen.Completed)
@@ -25584,42 +25782,42 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 finally
                 {
-                    async Task BoundedDeleteProbeTempAsync(string pathToDelete, bool wasCreated)
+                    async Task BoundedDeleteProbeTempAsync(string virtualPathToDelete, string canonPathToDelete, bool wasCreated)
                     {
                         if (!wasCreated) return;
                         if (clientBrokenDuringProbe || tok.IsCancellationRequested)
                         {
-                            PersistCleanupTicket(pathToDelete);
+                            TryPersistCleanupTicket(canonPathToDelete, enforceSiteCap: false);
                             return;
                         }
                         TimeSpan rem = RemainingBudget();
                         if (rem <= TimeSpan.FromMilliseconds(50))
                         {
-                            PersistCleanupTicket(pathToDelete);
+                            TryPersistCleanupTicket(canonPathToDelete, enforceSiteCap: false);
                             return;
                         }
                         TimeSpan delBudget = rem < TimeSpan.FromMilliseconds(1500) ? rem : TimeSpan.FromMilliseconds(1500);
                         var delExec = await BoundedStageTimeoutExecutor.ExecuteAsync(
-                            async t => { await client.DeleteFileAsync(pathToDelete, t).ConfigureAwait(false); return true; },
+                            async t => { await client.DeleteFileAsync(virtualPathToDelete, t).ConfigureAwait(false); return true; },
                             delBudget,
                             CancellationToken.None,
-                            onAbandonedPendingTask: pTask => QuarantineOnce(pTask, pathToDelete)).ConfigureAwait(false);
+                            onAbandonedPendingTask: pTask => QuarantineOnce(pTask, canonPathToDelete)).ConfigureAwait(false);
                         if (delExec.TimedOutNonCooperatively)
                         {
-                            QuarantineOnce(delExec.PendingTask, pathToDelete);
-                            PersistCleanupTicket(pathToDelete);
+                            QuarantineOnce(delExec.PendingTask, canonPathToDelete);
+                            TryPersistCleanupTicket(canonPathToDelete, enforceSiteCap: false);
                         }
                         else if (delExec.Completed && delExec.Value)
                         {
-                            CapabilityProbeCleanupStore.RemoveTicket(siteKey, pathToDelete);
+                            CapabilityProbeCleanupStore.RemoveTicket(siteKey, canonPathToDelete);
                         }
                         else
                         {
-                            PersistCleanupTicket(pathToDelete);
+                            TryPersistCleanupTicket(canonPathToDelete, enforceSiteCap: false);
                         }
                     }
-                    try { await BoundedDeleteProbeTempAsync(tmpA, tmpACreatedOrStarted).ConfigureAwait(false); } catch { }
-                    try { await BoundedDeleteProbeTempAsync(tmpB, tmpBCreatedOrStarted).ConfigureAwait(false); } catch { }
+                    try { await BoundedDeleteProbeTempAsync(tmpA, canonTmpA, tmpACreatedOrStarted).ConfigureAwait(false); } catch { }
+                    try { await BoundedDeleteProbeTempAsync(tmpB, canonTmpB, tmpBCreatedOrStarted).ConfigureAwait(false); } catch { }
                     try { if (File.Exists(localTmpA)) File.Delete(localTmpA); } catch { }
                     try { if (File.Exists(localTmpB)) File.Delete(localTmpB); } catch { }
                 }
@@ -25676,7 +25874,8 @@ public class FtpTransferEngine : IAsyncDisposable
         Action<IRemoteStorageClient>? onFreshProbeClientCreated = null,
         Action<IRemoteStorageClient>? onConnectionOpened = null,
         Action<IRemoteStorageClient>? onConnectionClosed = null,
-        Func<IRemoteStorageClient, IRemoteStorageClient, CancellationToken, Task<bool>>? tryAdoptActiveClientAsync = null)
+        Func<IRemoteStorageClient, IRemoteStorageClient, CancellationToken, Task<bool>>? tryAdoptActiveClientAsync = null,
+        Func<FtpConnectionInfo, IRemoteStorageClient>? freshClientFactoryOverride = null)
     {
         int pSlash = remotePath.LastIndexOf('/');
         string uploadParentDir = pSlash > 0 ? remotePath[..pSlash] : "/";
@@ -25738,19 +25937,44 @@ public class FtpTransferEngine : IAsyncDisposable
         var freshAdoptionSync = new object();
         long currentFreshProbeTicketId = 0;
         Action? releaseCurrentFreshGateIfAbandoned = null;
+        Func<(IRemoteStorageClient? Client, bool TrackedOpened)>? claimCurrentFreshForQuarantine = null;
         void RevokeActiveFreshProbeAdoption(Task? abandonedTask = null)
         {
             Action? releaseGate;
+            Func<(IRemoteStorageClient? Client, bool TrackedOpened)>? claimFresh = null;
             lock (freshAdoptionSync)
             {
                 Interlocked.Increment(ref currentFreshProbeTicketId);
                 releaseGate = releaseCurrentFreshGateIfAbandoned;
                 releaseCurrentFreshGateIfAbandoned = null;
+                if (abandonedTask != null)
+                {
+                    claimFresh = claimCurrentFreshForQuarantine;
+                    claimCurrentFreshForQuarantine = null;
+                }
             }
             try { releaseGate?.Invoke(); } catch { }
             if (abandonedTask != null)
             {
                 _ = abandonedTask.ContinueWith(static t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                if (claimFresh != null)
+                {
+                    var (abandonedFreshCli, wasOpened) = claimFresh();
+                    if (abandonedFreshCli != null)
+                    {
+                        // v2.7.19 (N1): 未完了 fresh 接続の破棄責任を有界隔離マネージャーへ移管し、
+                        // 元通信が永遠に戻らない場合でも有限時間で強制破棄＋同時接続数減算を 1 回だけ確実に実行する！
+                        QuarantineStandaloneClientBounded(
+                            abandonedFreshCli,
+                            abandonedTask,
+                            onDisposed: c =>
+                            {
+                                if (onConnectionClosed != null) onConnectionClosed(c);
+                                else if (wasOpened) autoRecovery3Diag?.RecordConcurrentConnectionExited();
+                            },
+                            countAsAbandonedFresh: true);
+                    }
+                }
             }
         }
         var ops = new SafeUploadRemoteOps
@@ -25780,6 +26004,11 @@ public class FtpTransferEngine : IAsyncDisposable
                 },
             CheckMainExistsWithFreshConnectionAsync = async tok =>
             {
+                // v2.7.19 (N1): 未完了のまま隔離待機中の fresh 接続数が上限を超えている場合は新たな fresh 接続を増殖させない
+                if (Volatile.Read(ref _activeAbandonedFreshProbeCount) >= MaxActiveAbandonedFreshProbes)
+                {
+                    return RemoteFileExistence.Unknown;
+                }
                 await _freshSwapProbeGate.WaitAsync(tok).ConfigureAwait(false);
                 int gateReleased = 0;
                 void ReleaseGateOnce()
@@ -25791,26 +26020,67 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 long myTicketId;
                 var expectedPrevClient = activeClient;
+                IRemoteStorageClient? fresh = null;
+                bool freshTrackedOpened = false;
+                int freshOwnershipClaimed = 0; // 0 = delegate owns, 1 = adopted / quarantined / disposed (exclusive!)
+                (IRemoteStorageClient? Client, bool TrackedOpened) TryClaimFreshOwnership()
+                {
+                    lock (freshAdoptionSync)
+                    {
+                        if (fresh == null || Interlocked.CompareExchange(ref freshOwnershipClaimed, 1, 0) != 0)
+                            return (null, false);
+                        var owned = fresh;
+                        bool opened = freshTrackedOpened;
+                        fresh = null;
+                        return (owned, opened);
+                    }
+                }
                 lock (freshAdoptionSync)
                 {
                     myTicketId = Interlocked.Increment(ref currentFreshProbeTicketId);
                     releaseCurrentFreshGateIfAbandoned = ReleaseGateOnce;
+                    claimCurrentFreshForQuarantine = TryClaimFreshOwnership;
                 }
-                IRemoteStorageClient? fresh = null;
-                bool freshTrackedOpened = false;
                 var probeSw = Stopwatch.StartNew();
                 try
                 {
                     autoRecovery3Diag?.RecordRecoveryExtraConnection();
                     autoRecovery3Diag?.RecordStageCommand("RecoveryFreshProbe");
-                    fresh = CreateClient(connInfo);
-                    onFreshProbeClientCreated?.Invoke(fresh);
-                    await ConnectClientAsync(fresh, connInfo, cachedProfile, tok, lockedEnc).ConfigureAwait(false);
-                    if (onConnectionOpened != null) onConnectionOpened(fresh);
-                    else autoRecovery3Diag?.RecordConcurrentConnectionEntered();
-                    freshTrackedOpened = true;
+                    var createdFresh = freshClientFactoryOverride != null ? freshClientFactoryOverride(connInfo) : CreateClient(connInfo);
+                    bool alreadyRevokedBeforeAttach = false;
+                    lock (freshAdoptionSync)
+                    {
+                        if (Volatile.Read(ref currentFreshProbeTicketId) != myTicketId)
+                        {
+                            alreadyRevokedBeforeAttach = true;
+                        }
+                        else
+                        {
+                            fresh = createdFresh;
+                        }
+                    }
+                    if (alreadyRevokedBeforeAttach)
+                    {
+                        try { await createdFresh.DisposeAsync().ConfigureAwait(false); } catch { }
+                        return RemoteFileExistence.Unknown;
+                    }
+                    onFreshProbeClientCreated?.Invoke(createdFresh);
+                    await ConnectClientAsync(createdFresh, connInfo, cachedProfile, tok, lockedEnc).ConfigureAwait(false);
+                    lock (freshAdoptionSync)
+                    {
+                        if (Volatile.Read(ref freshOwnershipClaimed) == 0 && ReferenceEquals(fresh, createdFresh))
+                        {
+                            if (onConnectionOpened != null) onConnectionOpened(createdFresh);
+                            else autoRecovery3Diag?.RecordConcurrentConnectionEntered();
+                            freshTrackedOpened = true;
+                        }
+                        else
+                        {
+                            return RemoteFileExistence.Unknown;
+                        }
+                    }
                     bool parentKnownAccessible = uploadBatchOptCtx != null && uploadBatchOptCtx.IsDirectoryEnsured(uploadParentDir);
-                    var probeEx = await fresh.CheckFileExistsThreeStateAsync(
+                    var probeEx = await createdFresh.CheckFileExistsThreeStateAsync(
                         remotePath,
                         isManagedInternalTempFile: false,
                         parentDirGuaranteedAccessible: parentKnownAccessible,
@@ -25821,35 +26091,38 @@ public class FtpTransferEngine : IAsyncDisposable
                     lock (freshAdoptionSync)
                     {
                         adoptionAllowed =
+                            Volatile.Read(ref freshOwnershipClaimed) == 0 &&
+                            ReferenceEquals(fresh, createdFresh) &&
                             !tok.IsCancellationRequested &&
                             !ct.IsCancellationRequested &&
                             Volatile.Read(ref currentFreshProbeTicketId) == myTicketId &&
                             probeEx != RemoteFileExistence.Unknown &&
-                            fresh.IsConnected;
+                            createdFresh.IsConnected;
                     }
                     if (adoptionAllowed)
                     {
                         bool adoptedOk = false;
                         if (tryAdoptActiveClientAsync != null)
                         {
-                            adoptedOk = await tryAdoptActiveClientAsync(expectedPrevClient, fresh, CancellationToken.None).ConfigureAwait(false);
+                            adoptedOk = await tryAdoptActiveClientAsync(expectedPrevClient, createdFresh, CancellationToken.None).ConfigureAwait(false);
                         }
                         else if (replaceActiveClientAsync != null)
                         {
                             lock (freshAdoptionSync)
                             {
-                                adoptionAllowed = !tok.IsCancellationRequested && !ct.IsCancellationRequested &&
+                                adoptionAllowed = Volatile.Read(ref freshOwnershipClaimed) == 0 &&
+                                                  !tok.IsCancellationRequested && !ct.IsCancellationRequested &&
                                                   Volatile.Read(ref currentFreshProbeTicketId) == myTicketId;
                             }
                             if (adoptionAllowed)
                             {
-                                await replaceActiveClientAsync(fresh, CancellationToken.None).ConfigureAwait(false);
+                                await replaceActiveClientAsync(createdFresh, CancellationToken.None).ConfigureAwait(false);
                                 adoptedOk = true;
                             }
                         }
                         else
                         {
-                            if (!ReferenceEquals(expectedPrevClient, fresh))
+                            if (!ReferenceEquals(expectedPrevClient, createdFresh))
                             {
                                 try { await expectedPrevClient.DisposeAsync().ConfigureAwait(false); } catch { }
                                 if (onConnectionClosed != null) onConnectionClosed(expectedPrevClient);
@@ -25859,10 +26132,12 @@ public class FtpTransferEngine : IAsyncDisposable
 
                         if (adoptedOk)
                         {
-                            var adopted = fresh;
-                            fresh = null;
-                            activeClient = adopted;
-                            log($"[Auto-Recovery 2.0 接続引継] 正常な新規接続へ引き継ぎ、後続の最終切替・検証を継続します: {remotePath}");
+                            var (claimedAdopted, _) = TryClaimFreshOwnership();
+                            if (claimedAdopted != null)
+                            {
+                                activeClient = claimedAdopted;
+                                log($"[Auto-Recovery 2.0 接続引継] 正常な新規接続へ引き継ぎ、後続の最終切替・検証を継続します: {remotePath}");
+                            }
                         }
                     }
                     return probeEx;
@@ -25876,13 +26151,15 @@ public class FtpTransferEngine : IAsyncDisposable
                         if (Volatile.Read(ref currentFreshProbeTicketId) == myTicketId)
                         {
                             releaseCurrentFreshGateIfAbandoned = null;
+                            claimCurrentFreshForQuarantine = null;
                         }
                     }
-                    if (fresh != null)
+                    var (toDispose, wasOpened) = TryClaimFreshOwnership();
+                    if (toDispose != null)
                     {
-                        try { await fresh.DisposeAsync().ConfigureAwait(false); } catch { }
-                        if (onConnectionClosed != null) onConnectionClosed(fresh);
-                        else if (freshTrackedOpened) autoRecovery3Diag?.RecordConcurrentConnectionExited();
+                        try { await toDispose.DisposeAsync().ConfigureAwait(false); } catch { }
+                        if (onConnectionClosed != null) onConnectionClosed(toDispose);
+                        else if (wasOpened) autoRecovery3Diag?.RecordConcurrentConnectionExited();
                     }
                     ReleaseGateOnce();
                 }
@@ -28117,13 +28394,13 @@ public class FtpTransferEngine : IAsyncDisposable
                                     onAbandonedPendingTask: pTask =>
                                     {
                                         ops.OnActiveClientNeedsQuarantine?.Invoke(pTask);
-                                        ops.OnAbandonedPathOperation?.Invoke(oldRemote, pTask);
+                                        ops.OnAbandonedPathOperation?.Invoke(ToCanonicalRemotePath(connInfo, oldRemote), pTask);
                                     });
                                 if (delExec.TimedOutNonCooperatively)
                                 {
                                     // v2.7.8 (P1-03): ファイル自体は公開済み成功であっても、非協調清掃ハングが残る接続は即座に隔離へ回す！
                                     ops.OnActiveClientNeedsQuarantine?.Invoke(delExec.PendingTask);
-                                    ops.OnAbandonedPathOperation?.Invoke(oldRemote, delExec.PendingTask);
+                                    ops.OnAbandonedPathOperation?.Invoke(ToCanonicalRemotePath(connInfo, oldRemote), delExec.PendingTask);
                                 }
                                 return delExec.Completed && delExec.Value;
                             },
@@ -31419,8 +31696,9 @@ public class FtpTransferEngine : IAsyncDisposable
                             {
                                 if (job.IsUpload)
                                 {
+                                    string jobResourceKey = BuildResourceKey(connInfoSnapshot);
                                     string canonJobPath = ToCanonicalRemotePath(connInfoSnapshot, job.RemotePath);
-                                    if (_inFlightPathGuard.IsPathQuarantined(canonJobPath))
+                                    if (_inFlightPathGuard.IsPathQuarantined(jobResourceKey, canonJobPath))
                                     {
                                         // v2.7.5 (P2-02): 同一パスで隔離中タスクが完了待ちの間は重複変更を遮断し、
                                         // このパスのみ短時間遅延再検証へ退避して他ファイルの転送を継続する。
@@ -31767,7 +32045,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                                 if (st == TransferStageKind.PostPublishVerify)
                                                     pendingPostVerifyPaths[job.RemotePath] = 1;
                                             },
-                                            onAbandonedPathOperation: (abPath, abTask) => _inFlightPathGuard.RegisterAbandonedPathOperation(abPath, abTask),
+                                            onAbandonedPathOperation: (abPath, abTask) => _inFlightPathGuard.RegisterAbandonedPathOperation(jobResourceKey, abPath, abTask),
                                             originJobId: jobExecutionIds[jobIndex],
                                             connectionGeneration: Volatile.Read(ref _connectionGeneration),
                                             onClientNeedsQuarantine: QuarantineClientImmediately,

@@ -1,3 +1,22 @@
+## [2.7.19] - 2026-12-28
+
+### v2.7.18 徹底レビュー全 5 件（N1〜N5 P2×5）完全修正＆結合テスト拡充
+- **N1 (P2) 期限切れ・取消された未完了 fresh 接続の有界隔離・強制破棄＆同時残存上限 (`FtpTransferEngine.cs`)**:
+  - `QuarantineStandaloneClientBounded` と同時残存上限 `MaxActiveAbandonedFreshProbes = 4`、および排他的な所有権移転 (`TryClaimFreshOwnership`) を導入。
+  - fresh 照会が非協調タイムアウトまたはユーザー取消された際、未完了タスクとともに fresh client の破棄責任を有界隔離（既定 30 秒上限で強制 `DisposeAsync`＋同時接続数減算 1 回のみ）へ移管し、元通信が戻らない場合のソケット／接続枠蓄積と二重破棄を解消。
+- **N2 (P2) 残置 TEMP 回収時の非協調タイムアウト／取消での browse 接続切り離し・隔離 (`FtpTransferEngine.cs`)**:
+  - `DrainPendingCapabilityProbeCleanupDetailedAsync` の存在確認・`DeleteFileAsync` 両方へ `onAbandonedPendingTask` を接続し、非協調タイムアウトやユーザー取消時は即座に後続チケットへの呼出を打ち切って `CapabilityProbeCleanupDrainResult(ClientRequiresQuarantine: true)` と隔離通知を返却。
+  - `ConnectAsync` から呼ぶ `DrainCapabilityProbeCleanupOnBrowseClientAsync` で `_browseClient` を即座に切り離して有界隔離へ移管し、次の一覧操作へ未完了接続が再利用されないよう保証。
+- **N3 (P2) 隔離ガード `_inFlightPathGuard` を資源識別子 (`BuildResourceKey`)＋正規パスで厳密スコープ化 (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - `InFlightPathOperationGuard` に `(resourceKey, canonicalRemotePath)` スコープキー（`BuildScopedKey`）を導入し、通常アップロード・公開後確認・OLD 清掃・能力プローブ・残置回収の全経路へ適用。別サーバーの同名パス（例: `/index.html`）への誤保留を根絶しつつ、同一資源の再接続・別エンジン間では保護を維持。
+- **N4 (P2) WebDAV 能力プローブ残置回収のパス契約統一＆旧仮想形式チケット移行 (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - `CapabilityProbeCleanupTicket` に明示的 `PathFormatVersion`（`0` = 旧 v2.7.18 仮想形式、`2` = 正規パス形式）を追加。登録・削除・ガードはすべて `ToCanonicalRemotePath` へ統一し、クライアント境界でのみ `TryToVirtualRemotePath` で変換。非ルート `WebDavBasePath`（`/dav`）配下の `/folder`・`/dav/folder` 両条件および旧形式移行で作成先と回収先の HTTP URI が完全一致。
+- **N5 (P2) 能力プローブ永続回収台帳の無欠損化・フェイルクローズ化・プロセス間排他 (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - 256 件超過時の未回収チケット切り捨て (`Take(256)`) を完全廃止し、1 回の回収件数上限 (`MaxTicketsPerDrainPass = 32`) と永続保持を分離。
+  - `PlatformServices.CrossProcessLock.ExecuteWithLock` によるプロセス間排他と `Flush(true)` 原子保存を導入。読込／JSON 解析失敗を空一覧扱いせず既存台帳を保全し、永続登録失敗時は未記録の能力プローブ `STOR` を開始せず安全に `Unknown`（通常二段階方式）へフォールバック。
+- **CI・テスト拡充（Core 990 → 995 件、Windows 47 件維持、Linux Secret Service TRX 保存追加）**:
+  - N1〜N5 の結合テスト 5 件（有界強制破棄・browse 切り離し・別サーバー分離・実 WebDAV 非ルート base 2 条件＋旧移行・260 件無欠損＋並列排他＋JSON 破損保全＋書込不能時 STOR 0 回）を追加し、`.github/workflows/build-and-release.yml` へ Linux Secret Service テストの TRX アーティファクト保存を追加。
+
 ## [2.7.18] - 2026-12-28
 
 ### アイドル遅延再検証ドレイン経路での `onDeferredQueueCountChanged` 通知漏れ修正（全 3 OS Core 990 件安定合格）

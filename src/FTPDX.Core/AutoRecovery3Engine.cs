@@ -2,6 +2,7 @@
 using System.Text.Json;
 using System.Text;
 using System.IO;
+using System.Security.Cryptography;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -10,7 +11,7 @@ using System.Threading;
 namespace FTPDX;
 
 /// <summary>
-/// v2.7.18 (§10): ブックマーク単位で設定可能なアップロード転送方式。
+/// v2.7.19 (§10): ブックマーク単位で設定可能なアップロード転送方式。
 /// ・StandardSafe (既定): 安全な二段階切替＋Auto-Recovery 3.0 による高速自動復帰。
 /// ・StrictSafe: 厳格な変更管理・承認・詳細検証を優先。
 /// ・DirectOverwriteFast (任意・既定 OFF): TEMP/OLD 二段階退避を省略して直接上書き転送する速度優先モード。
@@ -24,7 +25,7 @@ public enum UploadTransferMode
 }
 
 /// <summary>
-/// v2.7.18 (§6): 接続時および再アップロード時の復旧候補優先度。
+/// v2.7.19 (§6): 接続時および再アップロード時の復旧候補優先度。
 /// </summary>
 public enum AutoRecoveryPriorityTier
 {
@@ -59,7 +60,7 @@ public sealed record AutoRecovery3BackgroundProgress(
 }
 
 /// <summary>
-/// v2.7.18 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
+/// v2.7.19 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
 /// </summary>
 public sealed record AutoRecovery3DiagnosticsSnapshot(
     string AppVersion,
@@ -164,11 +165,11 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
 }
 
 /// <summary>
-/// v2.7.18 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
+/// v2.7.19 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
 /// </summary>
 public sealed class AutoRecovery3SessionDiagnostics
 {
-    public const string CurrentAppVersion = "2.7.18";
+    public const string CurrentAppVersion = "2.7.19";
 
     private readonly string _protocol;
     private readonly ConcurrentDictionary<string, int> _ftpReplyCodes = new(StringComparer.Ordinal);
@@ -345,7 +346,7 @@ public sealed class AutoRecovery3SessionDiagnostics
 }
 
 /// <summary>
-/// v2.7.18 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
+/// v2.7.19 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
 /// 任意の直接上書きモード安全ゲートを一元管理する静的ヘルパー。
 /// </summary>
 public static class AutoRecovery3Classifier
@@ -389,7 +390,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.7.18 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
+    /// v2.7.19 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
     /// MAIN=NotFound かつ管理 OLD (.ftpdxold) のみ残存し、サイズ一致・バックアップ不要・期待ハッシュ未記録のため
     /// 従来の厳格ハッシュ必須条件で永久停止していた復旧候補を安全に OLD->MAIN 復元できるか判定する。
     /// ・SizeOrContentMismatch / ThirdPartyConcurrentModification / UnspecifiedLegacy / Strict モード /
@@ -418,7 +419,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.7.18 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
+    /// v2.7.19 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
     /// 既定 OFF であり、StrictConfirm・ReadOnly・サーバー退避有効・必須バックアップ不備・未解決復旧ジャーナル存在時は強制ブロックする。
     /// </summary>
     public static AutoRecovery3DirectOverwriteDecision EvaluateDirectOverwriteFast(
@@ -453,7 +454,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.7.18 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
+    /// v2.7.19 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
     /// ・グローバルが Strict、またはブックマークが StrictSafe の場合は常に AutoRecoveryMode.Strict を適用する。
     /// ・StandardSafe / DirectOverwriteFast でグローバルが Standard の場合は AutoRecoveryMode.Standard を維持する。
     /// </summary>
@@ -468,7 +469,7 @@ public static class AutoRecovery3Classifier
 }
 
 /// <summary>
-/// v2.7.18 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
+/// v2.7.19 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
 /// </summary>
 public enum AutoRecovery3EntryDisposition
 {
@@ -484,7 +485,7 @@ public enum AutoRecovery3EntryDisposition
 }
 
 /// <summary>
-/// v2.7.18 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
+/// v2.7.19 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
 /// </summary>
 public sealed record AutoRecovery3BatchBreakdown(
     int TotalTargetCandidates,
@@ -507,7 +508,7 @@ public sealed record AutoRecovery3BatchBreakdown(
         ConnectFailedUnprocessedCount;
 
     /// <summary>
-    /// v2.7.18 (P2-03): 接続先スコープ内の全未解決エントリ母集団（内訳合計と常に完全一致する唯一の基準）。
+    /// v2.7.19 (P2-03): 接続先スコープ内の全未解決エントリ母集団（内訳合計と常に完全一致する唯一の基準）。
     /// 未評価 (UnprocessedCount) と評価済み一時保留 (TransientReverifyPendingCount) を厳格に分離する。
     /// </summary>
     public int TotalPendingEntries =>
@@ -522,7 +523,7 @@ public sealed record AutoRecovery3BatchBreakdown(
         PreservationProtectedCount;
 
     /// <summary>
-    /// v2.7.18 (P2-03): 未解決総件数 (自動再検証可能 + 手動確認待ち + 他プロセス処理中 + 保全保護中)。
+    /// v2.7.19 (P2-03): 未解決総件数 (自動再検証可能 + 手動確認待ち + 他プロセス処理中 + 保全保護中)。
     /// TotalPendingEntries - AutoResolvedCount と常に一致する。
     /// </summary>
     public int TotalUnresolvedCount =>
@@ -551,7 +552,7 @@ public sealed record AutoRecovery3BatchBreakdown(
 }
 
 /// <summary>
-/// v2.7.18 (P2-03): dispositions を唯一の状態管理元として維持しつつ、
+/// v2.7.19 (P2-03): dispositions を唯一の状態管理元として維持しつつ、
 /// 状態遷移ごとの O(1) 差分更新により 10,000〜100,000 件規模でも全体計算量 O(n) で
 /// 進捗スナップショットを生成する集計トラッカー。
 /// ・Unprocessed (未評価) と TransientReverifyPending (評価済み再検証待ち) を厳格に区別する。
@@ -684,7 +685,7 @@ public sealed class AutoRecovery3DispositionTracker
 }
 
 /// <summary>
-/// v2.7.18 (P1-01): ジョブ単位のアップロード送信元証明状態（試行回数ではなく実際のデータ送信実績に基づく）。
+/// v2.7.19 (P1-01): ジョブ単位のアップロード送信元証明状態（試行回数ではなく実際のデータ送信実績に基づく）。
 /// </summary>
 public enum UploadSourceProofState
 {
@@ -695,7 +696,7 @@ public enum UploadSourceProofState
 }
 
 /// <summary>
-/// v2.7.18 (P1-01): 複数回の内部リトライおよび Auto-Turbo ワーカー再配分 (RequeueJob) をまたいで
+/// v2.7.19 (P1-01): 複数回の内部リトライおよび Auto-Turbo ワーカー再配分 (RequeueJob) をまたいで
 /// 送信元の初期同一性情報と実データ送信証明状態を単調保持するジョブ単位ステートマシン。
 /// 一度確定した送信元証明情報 (FullHashProven / PartialTransmittedUnproven / SourceMutationDetected) は
 /// 後続試行の結果で無条件に上書きしない。
@@ -766,7 +767,7 @@ public sealed class UploadJobSourceIdentityState
     }
 
     /// <summary>
-    /// v2.7.18 (P1-01): 失敗・安全停止・キャンセル・ワーカー異常終了の各境界で
+    /// v2.7.19 (P1-01): 失敗・安全停止・キャンセル・ワーカー異常終了の各境界で
     /// FailedTransferItem へ安全に引き継ぐ送信元証明スナップショットを生成する。
     /// ・確定済み SHA-256 は安全停止・内容変更検知・キャンセル後も消去せず保持する。
     /// ・部分転送済みかつ完全ハッシュ未取得の場合は Identity=null, ProofState=PartialTransmittedUnproven を返し、
@@ -810,7 +811,7 @@ public sealed class UploadJobSourceIdentityState
 }
 
 /// <summary>
-/// v2.7.18 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
+/// v2.7.19 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
 /// 失敗ファイル再送・ダウンロード）間のパス単位排他制御およびセッション分離を管理するコーディネータ。
 /// ・競合しない別パスの通常転送はバックグラウンド復旧の完了を待たずに即座に進行可能。
 /// ・バックグラウンド復旧が現在 claim 中の同一パスに対してのみ、2秒で打ち切らず解放完了まで安全待機する。
@@ -1007,7 +1008,7 @@ public sealed class AutoRecovery3BackgroundCoordinator
 
 
 /// <summary>
-/// v2.7.18 (P1-01): ファイル単位・ワーカー単位の無進捗監視および工程別タイムアウト管理用ステージ種別。
+/// v2.7.19 (P1-01): ファイル単位・ワーカー単位の無進捗監視および工程別タイムアウト管理用ステージ種別。
 /// </summary>
 public enum TransferStageKind
 {
@@ -1059,7 +1060,7 @@ public sealed record TransferHeartbeatSnapshot(
 }
 
 /// <summary>
-/// v2.7.18 (P1-01): 転送中の長時間沈黙（6分無出力等）を根絶するための工程監視・5秒ハートビート・
+/// v2.7.19 (P1-01): 転送中の長時間沈黙（6分無出力等）を根絶するための工程監視・5秒ハートビート・
 /// 工程全体タイムアウト予算算出エンジン。正常転送ホットパスではロックフリー辞書更新のみで極低オーバーヘッドを維持する。
 /// </summary>
 public sealed class TransferStageWatchdog
@@ -1246,7 +1247,7 @@ public sealed class TransferStageWatchdog
 
 
 /// <summary>
-/// v2.7.18 (P2-04): StandardSafe におけるサーバーの安全な直接置換リネーム能力 (RNFR temp -> RNTO main) の状態。
+/// v2.7.19 (P2-04): StandardSafe におけるサーバーの安全な直接置換リネーム能力 (RNFR temp -> RNTO main) の状態。
 /// 一時通信障害では能力状態を ConfirmedUnsupported へ誤遷移させない。
 /// </summary>
 public enum DirectOverwriteRenameCapabilityState
@@ -1257,7 +1258,7 @@ public enum DirectOverwriteRenameCapabilityState
 }
 
 /// <summary>
-/// v2.7.18 (P2-04): サーバー／接続セッション単位で直接置換能力を Single-Flight で 1 回だけ判定し共有するキャッシュ。
+/// v2.7.19 (P2-04): サーバー／接続セッション単位で直接置換能力を Single-Flight で 1 回だけ判定し共有するキャッシュ。
 /// 利用者ファイルではなく管理用一時ファイルペアでのみ能力確認を行い、一時通信障害では未確認 (Unknown) を維持する。
 /// </summary>
 public sealed class DirectOverwriteCapabilityCache
@@ -1326,7 +1327,7 @@ public sealed class DirectOverwriteCapabilityCache
     }
 
     /// <summary>
-    /// v2.7.18 (P2-02): Single-Flight で 1 回のプローブ結果を ConfirmedSupported / ConfirmedUnsupported / Unknown
+    /// v2.7.19 (P2-02): Single-Flight で 1 回のプローブ結果を ConfirmedSupported / ConfirmedUnsupported / Unknown
     /// のいずれであっても待機中ワーカー全員で共有し、Unknown 時はクールダウン期間を設けて反復プローブを防止する。
     /// 接続世代 (connectionGeneration) が変わると自動的に再判定される。認証／セキュリティ例外は握りつぶさず伝播する。
     /// </summary>
@@ -1390,21 +1391,38 @@ public sealed class DirectOverwriteCapabilityCache
 }
 
 /// <summary>
-/// v2.7.18 (P2-02): 非協調的キャンセルにより切り離された旧通信タスクがまだバックグラウンドで完了待ちの間、
+/// v2.7.19 (P2-02): 非協調的キャンセルにより切り離された旧通信タスクがまだバックグラウンドで完了待ちの間、
 /// 同一リモートパスへの重複変更操作を排他遮断しつつ、他の非競合パスの転送を妨げないガード。
 /// </summary>
 public sealed class InFlightPathOperationGuard
 {
-    private readonly ConcurrentDictionary<string, Task> _abandonedByPath = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task> _abandonedByScopedPath = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// v2.7.19 (N3): リモート資源識別子 (BuildResourceKey) と正規リモートパス (ToCanonicalRemotePath) を
+    /// 結合した一意キーを生成し、別サーバーの同名パスを誤って保留することを防止しつつ、
+    /// 同一資源への再接続・別エンジン間では未完了操作の保護を一貫維持する。
+    /// </summary>
+    public static string BuildScopedKey(string? resourceKey, string? canonicalRemotePath)
+    {
+        string pathPart = (canonicalRemotePath ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(pathPart)) return "";
+        string resPart = (resourceKey ?? "").Trim();
+        return string.IsNullOrEmpty(resPart) ? pathPart : $"{resPart}\n{pathPart}";
+    }
 
     public bool IsPathQuarantined(string? canonicalRemotePath)
+        => IsPathQuarantined(resourceKey: null, canonicalRemotePath);
+
+    public bool IsPathQuarantined(string? resourceKey, string? canonicalRemotePath)
     {
-        if (string.IsNullOrWhiteSpace(canonicalRemotePath)) return false;
-        if (_abandonedByPath.TryGetValue(canonicalRemotePath, out var t))
+        string key = BuildScopedKey(resourceKey, canonicalRemotePath);
+        if (string.IsNullOrEmpty(key)) return false;
+        if (_abandonedByScopedPath.TryGetValue(key, out var t))
         {
             if (t.IsCompleted)
             {
-                _abandonedByPath.TryRemove(new KeyValuePair<string, Task>(canonicalRemotePath, t));
+                _abandonedByScopedPath.TryRemove(new KeyValuePair<string, Task>(key, t));
                 return false;
             }
             return true;
@@ -1417,7 +1435,7 @@ public sealed class InFlightPathOperationGuard
         get
         {
             int c = 0;
-            foreach (var kv in _abandonedByPath)
+            foreach (var kv in _abandonedByScopedPath)
             {
                 if (!kv.Value.IsCompleted) c++;
             }
@@ -1426,21 +1444,25 @@ public sealed class InFlightPathOperationGuard
     }
 
     public void RegisterAbandonedPathOperation(string canonicalRemotePath, Task pendingOperation)
+        => RegisterAbandonedPathOperation(resourceKey: null, canonicalRemotePath, pendingOperation);
+
+    public void RegisterAbandonedPathOperation(string? resourceKey, string canonicalRemotePath, Task pendingOperation)
     {
-        if (string.IsNullOrWhiteSpace(canonicalRemotePath) || pendingOperation == null || pendingOperation.IsCompleted) return;
-        _abandonedByPath[canonicalRemotePath] = pendingOperation;
-        _ = CleanupWhenCompletedAsync(canonicalRemotePath, pendingOperation);
+        string key = BuildScopedKey(resourceKey, canonicalRemotePath);
+        if (string.IsNullOrEmpty(key) || pendingOperation == null || pendingOperation.IsCompleted) return;
+        _abandonedByScopedPath[key] = pendingOperation;
+        _ = CleanupWhenCompletedAsync(key, pendingOperation);
     }
 
-    private async Task CleanupWhenCompletedAsync(string path, Task pendingOperation)
+    private async Task CleanupWhenCompletedAsync(string scopedKey, Task pendingOperation)
     {
         try { await pendingOperation.ConfigureAwait(false); } catch { }
-        _abandonedByPath.TryRemove(new KeyValuePair<string, Task>(path, pendingOperation));
+        _abandonedByScopedPath.TryRemove(new KeyValuePair<string, Task>(scopedKey, pendingOperation));
     }
 }
 
 /// <summary>
-/// v2.7.18 (P2-02): 通信ライブラリが CancellationToken に応答しない場合でも、
+/// v2.7.19 (P2-02): 通信ライブラリが CancellationToken に応答しない場合でも、
 /// 工程全体タイムアウト予算を超過した時点で確実にワーカーを解放し、実際の未完了タスク (PendingTask) を返す実行ヘルパー。
 /// </summary>
 public static class BoundedStageTimeoutExecutor
@@ -1503,7 +1525,7 @@ public static class BoundedStageTimeoutExecutor
             }
         }
 
-        // v2.7.18 (F2): ユーザー取消時でも未完了（非協調）タスクが残る場合は、
+        // v2.7.19 (F2): ユーザー取消時でも未完了（非協調）タスクが残る場合は、
         // 短い協調猶予 (50ms) の後に必ず未観測例外保護 + onAbandonedPendingTask による所有移管を
         // ThrowIfCancellationRequested() より先に完了させ、同じ client への後続清掃 API 呼出を完全遮断する。
         if (userCt.IsCancellationRequested)
@@ -1546,7 +1568,7 @@ public static class BoundedStageTimeoutExecutor
 }
 
 /// <summary>
-/// v2.7.18 (R7 / T24): GUI ログキューの各項目に投入時刻を付与し、最古未表示ログの実滞留時間を
+/// v2.7.19 (R7 / T24): GUI ログキューの各項目に投入時刻を付与し、最古未表示ログの実滞留時間を
 /// バッチ単位で正確に計測する本番トラッカー（未計測 null と実測 0 秒を厳密区別）。
 /// </summary>
 public sealed class UiLogFlushLagTracker
@@ -1622,9 +1644,10 @@ public sealed class UiLogFlushLagTracker
 
 
 /// <summary>
-/// v2.7.18 (F7): 直接置換能力プローブで作成した管理用一時ファイル (._ftpdx_cap_*.ftpdxtmp) の
-/// 永続回収チケット。作成開始前に永続化し、同期清掃失敗・タイムアウト・アプリ再起動後にも
-/// 健全な接続から安全に照合・回収する。
+/// v2.7.19 (N4 / N5): 直接置換能力プローブで作成した管理用一時ファイル (._ftpdx_cap_*.ftpdxtmp) の
+/// 永続回収チケット。
+/// ・PathFormatVersion == 2 (CanonicalPathFormatVersion): RemotePath は ToCanonicalRemotePath() による正規パス。
+/// ・PathFormatVersion == 0 (旧 v2.7.16〜v2.7.19 形式): RemotePath は当時の仮想パスとして識別し安全移行する。
 /// </summary>
 public sealed record CapabilityProbeCleanupTicket(
     string Id,
@@ -1634,11 +1657,22 @@ public sealed record CapabilityProbeCleanupTicket(
     string CreatedAtUtc,
     int AttemptCount = 0,
     string NextRetryAfterUtc = "",
-    bool HeldDirectoryConflict = false);
+    bool HeldDirectoryConflict = false,
+    int PathFormatVersion = 0)
+{
+    public const int LegacyVirtualPathFormatVersion = 0;
+    public const int CanonicalPathFormatVersion = 2;
+}
 
 public static class CapabilityProbeCleanupStore
 {
-    private const int MaxStoredTickets = 256;
+    /// <summary>
+    /// v2.7.19 (N5): 永続台帳は未回収チケットを件数超過で絶対に破棄しない。
+    /// 1 回の回収パスでの実行件数上限（前景ブロック防止）と、新規任意プローブの開始ゲート上限のみを分離定義する。
+    /// </summary>
+    public const int MaxTicketsPerDrainPass = 32;
+    public const int MaxPendingTicketsPerSiteForNewProbe = 256;
+    private const string DefaultCrossProcessMutexName = @"Local\FTPDX.CapabilityProbeCleanupStore.Lock";
     private static readonly object Sync = new();
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
@@ -1659,112 +1693,319 @@ public static class CapabilityProbeCleanupStore
                leaf.EndsWith(".ftpdxtmp", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static List<CapabilityProbeCleanupTicket> LoadUnlocked()
+    private static T ExecuteWithCrossProcessLock<T>(Func<T> action)
     {
-        try
+        string dir = EffectiveDirectory;
+        string mutexName = string.IsNullOrWhiteSpace(DirectoryOverride)
+            ? DefaultCrossProcessMutexName
+            : $"Local\\FTPDX.CapCleanup.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(dir))).ToLowerInvariant()[..12]}";
+        lock (Sync)
         {
-            if (!File.Exists(FilePath)) return new List<CapabilityProbeCleanupTicket>();
-            string json = File.ReadAllText(FilePath, Encoding.UTF8);
-            var list = JsonSerializer.Deserialize<List<CapabilityProbeCleanupTicket>>(json, JsonOpts);
-            return list ?? new List<CapabilityProbeCleanupTicket>();
-        }
-        catch
-        {
-            return new List<CapabilityProbeCleanupTicket>();
+            return PlatformServices.CrossProcessLock.ExecuteWithLock(
+                mutexName,
+                dir,
+                TimeSpan.FromSeconds(5),
+                "能力プローブ回収台帳のプロセス間ロックを取得できませんでした。",
+                action);
         }
     }
 
-    private static void SaveUnlocked(List<CapabilityProbeCleanupTicket> tickets)
+    private static bool TryLoadStrictUnlocked(out List<CapabilityProbeCleanupTicket> tickets, out string error)
     {
+        tickets = new List<CapabilityProbeCleanupTicket>();
+        error = "";
+        if (!File.Exists(FilePath))
+        {
+            return true;
+        }
+        try
+        {
+            string json = File.ReadAllText(FilePath, Encoding.UTF8);
+            var list = JsonSerializer.Deserialize<List<CapabilityProbeCleanupTicket>>(json, JsonOpts);
+            if (list == null)
+            {
+                error = "能力プローブ回収台帳の JSON 内容が空または null です。";
+                return false;
+            }
+            tickets = list;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // v2.7.19 (N5): 読込／JSON 解析失敗を「空の正常一覧」と誤認せず fail-closed で既存ファイルを保全する！
+            error = ex.Message;
+            return false;
+        }
+    }
+
+    private static bool TrySaveStrictUnlocked(List<CapabilityProbeCleanupTicket> tickets, out string error)
+    {
+        error = "";
+        string tmp = "";
         try
         {
             Directory.CreateDirectory(EffectiveDirectory);
-            string tmp = FilePath + $".{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(tickets, JsonOpts), new UTF8Encoding(false));
+            tmp = FilePath + $".{Guid.NewGuid():N}.tmp";
+            byte[] payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(tickets, JsonOpts));
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(payload, 0, payload.Length);
+                fs.Flush(flushToDisk: true);
+            }
             File.Move(tmp, FilePath, overwrite: true);
+            tmp = "";
+            return true;
         }
-        catch { }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            if (!string.IsNullOrEmpty(tmp))
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+            return false;
+        }
     }
 
-    public static CapabilityProbeCleanupTicket RegisterTicket(string siteKey, string remotePath, string operationId)
+    /// <summary>
+    /// v2.7.19 (N5): プロセス間排他・フェイルクローズ・無欠損で回収チケットを永続登録する。
+    /// 読込失敗・JSON 破損・書込失敗時は false を返し、既存台帳を上書きせず、未記録プローブ開始を抑止する。
+    /// </summary>
+    public static bool TryRegisterTicket(
+        string siteKey,
+        string remotePath,
+        string operationId,
+        out CapabilityProbeCleanupTicket? registeredTicket,
+        out string error,
+        int pathFormatVersion = CapabilityProbeCleanupTicket.CanonicalPathFormatVersion,
+        bool enforceNewProbeSiteCap = false)
     {
-        var ticket = new CapabilityProbeCleanupTicket(
+        registeredTicket = null;
+        error = "";
+        if (string.IsNullOrWhiteSpace(siteKey) || !IsValidCapabilityProbeTempPath(remotePath))
+        {
+            error = "サイトキーまたは能力プローブ一時ファイルパスが不正です。";
+            return false;
+        }
+
+        try
+        {
+            string localErr = "";
+            CapabilityProbeCleanupTicket? localTicket = null;
+            bool ok = ExecuteWithCrossProcessLock(() =>
+            {
+                if (!TryLoadStrictUnlocked(out var list, out localErr))
+                {
+                    return false;
+                }
+                var existing = list.FirstOrDefault(t =>
+                    string.Equals(t.SiteKey, siteKey, StringComparison.Ordinal) &&
+                    string.Equals(t.RemotePath, remotePath, StringComparison.Ordinal));
+                if (existing != null)
+                {
+                    localTicket = existing;
+                    return true;
+                }
+                if (enforceNewProbeSiteCap)
+                {
+                    int sitePending = list.Count(t => string.Equals(t.SiteKey, siteKey, StringComparison.Ordinal));
+                    if (sitePending >= MaxPendingTicketsPerSiteForNewProbe)
+                    {
+                        localErr = $"未回収チケットが上限 ({MaxPendingTicketsPerSiteForNewProbe}) に達しているため新規任意プローブを控えます。";
+                        return false;
+                    }
+                }
+                var ticket = new CapabilityProbeCleanupTicket(
+                    Id: Guid.NewGuid().ToString("N"),
+                    SiteKey: siteKey,
+                    RemotePath: remotePath,
+                    OperationId: operationId ?? "",
+                    CreatedAtUtc: DateTime.UtcNow.ToString("O"),
+                    PathFormatVersion: pathFormatVersion);
+                list.Add(ticket);
+                if (!TrySaveStrictUnlocked(list, out localErr))
+                {
+                    return false;
+                }
+                localTicket = ticket;
+                return true;
+            });
+            registeredTicket = localTicket;
+            error = localErr;
+            return ok;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
+
+    public static CapabilityProbeCleanupTicket RegisterTicket(
+        string siteKey,
+        string remotePath,
+        string operationId,
+        int pathFormatVersion = CapabilityProbeCleanupTicket.CanonicalPathFormatVersion)
+    {
+        if (TryRegisterTicket(siteKey, remotePath, operationId, out var ticket, out _, pathFormatVersion) && ticket != null)
+        {
+            return ticket;
+        }
+        return new CapabilityProbeCleanupTicket(
             Id: Guid.NewGuid().ToString("N"),
             SiteKey: siteKey ?? "",
             RemotePath: remotePath ?? "",
             OperationId: operationId ?? "",
-            CreatedAtUtc: DateTime.UtcNow.ToString("O"));
-        if (string.IsNullOrWhiteSpace(siteKey) || !IsValidCapabilityProbeTempPath(remotePath))
-            return ticket;
+            CreatedAtUtc: DateTime.UtcNow.ToString("O"),
+            PathFormatVersion: pathFormatVersion);
+    }
 
-        lock (Sync)
+    public static bool TryMigrateTicketPathToCanonical(string siteKey, string legacyPath, string canonicalPath, out string error)
+    {
+        error = "";
+        if (string.IsNullOrWhiteSpace(siteKey) || string.IsNullOrWhiteSpace(legacyPath) || !IsValidCapabilityProbeTempPath(canonicalPath))
+            return false;
+        try
         {
-            var list = LoadUnlocked();
-            if (!list.Any(t => string.Equals(t.SiteKey, siteKey, StringComparison.Ordinal) &&
-                               string.Equals(t.RemotePath, remotePath, StringComparison.Ordinal)))
+            string localErr = "";
+            bool ok = ExecuteWithCrossProcessLock(() =>
             {
-                list.Add(ticket);
-                if (list.Count > MaxStoredTickets)
+                if (!TryLoadStrictUnlocked(out var list, out localErr)) return false;
+                int idx = list.FindIndex(t =>
+                    string.Equals(t.SiteKey, siteKey, StringComparison.Ordinal) &&
+                    string.Equals(t.RemotePath, legacyPath, StringComparison.Ordinal) &&
+                    t.PathFormatVersion < CapabilityProbeCleanupTicket.CanonicalPathFormatVersion);
+                if (idx < 0) return true;
+                var cur = list[idx];
+                bool dupCanonicalExists = false;
+                for (int i = 0; i < list.Count; i++)
                 {
-                    list = list.OrderByDescending(t => t.CreatedAtUtc, StringComparer.Ordinal).Take(MaxStoredTickets).Reverse().ToList();
+                    if (i == idx) continue;
+                    var t = list[i];
+                    if (string.Equals(t.SiteKey, siteKey, StringComparison.Ordinal) &&
+                        string.Equals(t.RemotePath, canonicalPath, StringComparison.Ordinal) &&
+                        t.PathFormatVersion >= CapabilityProbeCleanupTicket.CanonicalPathFormatVersion)
+                    {
+                        dupCanonicalExists = true;
+                        break;
+                    }
                 }
-                SaveUnlocked(list);
-            }
+                if (dupCanonicalExists)
+                {
+                    list.RemoveAt(idx);
+                }
+                else
+                {
+                    list[idx] = cur with
+                    {
+                        RemotePath = canonicalPath,
+                        PathFormatVersion = CapabilityProbeCleanupTicket.CanonicalPathFormatVersion
+                    };
+                }
+                return TrySaveStrictUnlocked(list, out localErr);
+            });
+            error = localErr;
+            return ok;
         }
-        return ticket;
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
     }
 
-    public static void RemoveTicket(string siteKey, string remotePath)
+    public static bool RemoveTicket(string siteKey, string remotePath)
     {
-        if (string.IsNullOrWhiteSpace(siteKey) || string.IsNullOrWhiteSpace(remotePath)) return;
-        lock (Sync)
+        if (string.IsNullOrWhiteSpace(siteKey) || string.IsNullOrWhiteSpace(remotePath)) return false;
+        try
         {
-            var list = LoadUnlocked();
-            int removed = list.RemoveAll(t =>
-                string.Equals(t.SiteKey, siteKey, StringComparison.Ordinal) &&
-                string.Equals(t.RemotePath, remotePath, StringComparison.Ordinal));
-            if (removed > 0) SaveUnlocked(list);
-        }
-    }
-
-    public static void RecordRetryBackoff(string siteKey, string remotePath, bool heldDirectoryConflict = false, DateTime? nextRetryUtc = null)
-    {
-        if (string.IsNullOrWhiteSpace(siteKey) || string.IsNullOrWhiteSpace(remotePath)) return;
-        lock (Sync)
-        {
-            var list = LoadUnlocked();
-            int idx = list.FindIndex(t =>
-                string.Equals(t.SiteKey, siteKey, StringComparison.Ordinal) &&
-                string.Equals(t.RemotePath, remotePath, StringComparison.Ordinal));
-            if (idx < 0) return;
-            var cur = list[idx];
-            int nextAttempts = cur.AttemptCount + 1;
-            int backoffSec = Math.Min(300, 5 * (1 << Math.Min(5, nextAttempts - 1)));
-            DateTime due = nextRetryUtc ?? DateTime.UtcNow.AddSeconds(backoffSec);
-            list[idx] = cur with
+            return ExecuteWithCrossProcessLock(() =>
             {
-                AttemptCount = nextAttempts,
-                NextRetryAfterUtc = due.ToString("O"),
-                HeldDirectoryConflict = cur.HeldDirectoryConflict || heldDirectoryConflict
-            };
-            SaveUnlocked(list);
+                if (!TryLoadStrictUnlocked(out var list, out _)) return false;
+                int removed = list.RemoveAll(t =>
+                    string.Equals(t.SiteKey, siteKey, StringComparison.Ordinal) &&
+                    string.Equals(t.RemotePath, remotePath, StringComparison.Ordinal));
+                if (removed <= 0) return true;
+                return TrySaveStrictUnlocked(list, out _);
+            });
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool RecordRetryBackoff(string siteKey, string remotePath, bool heldDirectoryConflict = false, DateTime? nextRetryUtc = null)
+    {
+        if (string.IsNullOrWhiteSpace(siteKey) || string.IsNullOrWhiteSpace(remotePath)) return false;
+        try
+        {
+            return ExecuteWithCrossProcessLock(() =>
+            {
+                if (!TryLoadStrictUnlocked(out var list, out _)) return false;
+                int idx = list.FindIndex(t =>
+                    string.Equals(t.SiteKey, siteKey, StringComparison.Ordinal) &&
+                    string.Equals(t.RemotePath, remotePath, StringComparison.Ordinal));
+                if (idx < 0) return false;
+                var cur = list[idx];
+                int nextAttempts = cur.AttemptCount + 1;
+                int backoffSec = Math.Min(300, 5 * (1 << Math.Min(5, nextAttempts - 1)));
+                DateTime due = nextRetryUtc ?? DateTime.UtcNow.AddSeconds(backoffSec);
+                list[idx] = cur with
+                {
+                    AttemptCount = nextAttempts,
+                    NextRetryAfterUtc = due.ToString("O"),
+                    HeldDirectoryConflict = cur.HeldDirectoryConflict || heldDirectoryConflict
+                };
+                return TrySaveStrictUnlocked(list, out _);
+            });
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool TryLoadForSite(string siteKey, out IReadOnlyList<CapabilityProbeCleanupTicket> tickets, out string error)
+    {
+        tickets = Array.Empty<CapabilityProbeCleanupTicket>();
+        error = "";
+        if (string.IsNullOrWhiteSpace(siteKey)) return true;
+        try
+        {
+            string localErr = "";
+            List<CapabilityProbeCleanupTicket> filtered = new();
+            bool ok = ExecuteWithCrossProcessLock(() =>
+            {
+                if (!TryLoadStrictUnlocked(out var list, out localErr)) return false;
+                filtered = list.Where(t => string.Equals(t.SiteKey, siteKey, StringComparison.Ordinal)).ToList();
+                return true;
+            });
+            tickets = filtered;
+            error = localErr;
+            return ok;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
         }
     }
 
     public static IReadOnlyList<CapabilityProbeCleanupTicket> LoadForSite(string siteKey)
-    {
-        if (string.IsNullOrWhiteSpace(siteKey)) return Array.Empty<CapabilityProbeCleanupTicket>();
-        lock (Sync)
-        {
-            return LoadUnlocked()
-                .Where(t => string.Equals(t.SiteKey, siteKey, StringComparison.Ordinal))
-                .ToList();
-        }
-    }
+        => TryLoadForSite(siteKey, out var tickets, out _) ? tickets : Array.Empty<CapabilityProbeCleanupTicket>();
 
     public static void ClearAllForTest()
     {
-        lock (Sync)
+        try
+        {
+            ExecuteWithCrossProcessLock(() =>
+            {
+                try { if (File.Exists(FilePath)) File.Delete(FilePath); } catch { }
+                return true;
+            });
+        }
+        catch
         {
             try { if (File.Exists(FilePath)) File.Delete(FilePath); } catch { }
         }

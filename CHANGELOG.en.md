@@ -1,3 +1,18 @@
+## [2.7.19] - 2026-12-28
+
+### Resolve All 5 Issues From v2.7.18 Deep Review (N1–N5 P2×5) & Expand Integration Tests
+- **N1 (P2) Bounded Quarantine, Force-Dispose & Concurrency Cap for Abandoned Fresh Probes (`FtpTransferEngine.cs`)**:
+  - Added `QuarantineStandaloneClientBounded`, `MaxActiveAbandonedFreshProbes = 4`, and exclusive ownership transfer (`TryClaimFreshOwnership`) so abandoned fresh-probe clients are force-disposed strictly once within the bounded ceiling with balanced connection accounting even when underlying I/O never returns.
+- **N2 (P2) Detach & Quarantine Hung Browse Client During Capability-Probe Cleanup Drain (`FtpTransferEngine.cs`)**:
+  - Wired `onAbandonedPendingTask` into both existence check and `DeleteFileAsync` inside `DrainPendingCapabilityProbeCleanupDetailedAsync`, aborting further ticket calls immediately and detaching `_browseClient` inside `DrainCapabilityProbeCleanupOnBrowseClientAsync` so subsequent browse calls always acquire a healthy connection.
+- **N3 (P2) Scope `InFlightPathOperationGuard` by `(resourceKey, canonicalRemotePath)` (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - Added `BuildScopedKey(resourceKey, canonicalRemotePath)` across upload, post-publish verify, OLD cleanup, capability probe, and cleanup drain so server A's quarantined `/index.html` never defers server B's `/index.html` while preserving protection across reconnects and engine instances for the same resource.
+- **N4 (P2) Canonical Path Contract & Legacy Virtual Ticket Migration for WebDAV Cleanup (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - Added explicit `PathFormatVersion` (`0` = legacy virtual, `2` = canonical) to `CapabilityProbeCleanupTicket`, unifying storage/guarding on `ToCanonicalRemotePath` and converting at the client boundary via `TryToVirtualRemotePath` so non-root WebDAV base paths (`/dav` + `/folder` and `/dav` + `/dav/folder`) match exact HTTP URIs and migrate legacy tickets safely.
+- **N5 (P2) Lossless, Fail-Closed, Cross-Process-Locked Cleanup Store (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - Removed silent 256-ticket eviction, separated per-drain cap (`MaxTicketsPerDrainPass = 32`) from lossless persistence, added `PlatformServices.CrossProcessLock` + `Flush(true)` atomic saves, prevented corrupt/unreadable JSON from being overwritten as empty, and prevented capability probe `STOR` from starting when ticket persistence fails.
+- **CI & Tests (990 -> 995 Core Tests, 47 Windows Tests + Linux Secret Service TRX Artifact Upload)**.
+
 ## [2.7.18] - 2026-12-28
 
 ### Fix Missing `onDeferredQueueCountChanged` Notification in Idle Deferred Drain Loop (990 Core Tests Stable Across All 3 OSes)
