@@ -1,3 +1,12 @@
+## [2.7.24] - 2026-12-28
+
+### `FtpTransferEngine.cs`・`Schema13UpgradeCompatibilityTests.cs` ビルドエラー（CS1061 ×2）解消
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - L32629 の `jobSourceState.HasTransmittedAnyBytes` を実定義の `prevRep > 0 || (jobSourceState != null && jobSourceState.ProofState != UploadSourceProofState.NotYetTransmitted)` へ修正し、`jobSourceState == null` 時も安全化（CS1061 解消）。
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `V2723_Perf_RecoveryPreservationExcludesWindow_AndUnrelatedRiskyEntryStillUsesWalFastAppend` の `win.HadRetryOrRollback` を実定義の `win.HasRetryOrRollbackInWindow` へ修正（CS1061 事前解消）。
+- v2.7.23 の R1〜R6 全修正・Auto-Turbo 復旧保全ウィンドウ除外・Journal WAL 3.0／fsync 最適化（Core 1,011 件・Windows 47 件・Linux Secret Service 2 件・Schema 14・保全マニフェスト Schema 3）はすべて維持。
+
 ## [2.7.23] - 2026-12-28
 
 ### v2.7.22 徹底レビュー全 6 件（R1〜R6 P2×6）＋実機性能改善 2 件（Auto-Turbo 誤減速防止・Journal 負荷最適化）

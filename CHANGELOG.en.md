@@ -1,3 +1,12 @@
+## [2.7.24] - 2026-12-28
+
+### Fix 2 Build Errors (CS1061 ×2) in `FtpTransferEngine.cs` and `Schema13UpgradeCompatibilityTests.cs`
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Replaced undefined `jobSourceState.HasTransmittedAnyBytes` at line 32629 with `prevRep > 0 || (jobSourceState != null && jobSourceState.ProofState != UploadSourceProofState.NotYetTransmitted)` and guarded null `jobSourceState` safely.
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - Fixed `win.HadRetryOrRollback` -> `win.HasRetryOrRollbackInWindow` in `V2723_Perf_RecoveryPreservationExcludesWindow_AndUnrelatedRiskyEntryStillUsesWalFastAppend`.
+- All v2.7.23 R1–R6 fixes, Auto-Turbo recovery-preservation window exclusion, and Journal WAL/fsync optimizations (1,011 Core tests, 47 Windows tests, 2 Linux Secret Service tests, Journal Schema 14, Manifest Schema 3) remain intact.
+
 ## [2.7.23] - 2026-12-28
 
 ### Resolve All 6 P2 Issues From v2.7.22 Review (R1–R6) + 2 Real-Device Performance Optimizations

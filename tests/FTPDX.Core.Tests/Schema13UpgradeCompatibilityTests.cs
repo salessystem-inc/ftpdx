@@ -646,7 +646,7 @@ public sealed class Schema13UpgradeCompatibilityTests
     // =========================================================================
     // v2.7.23 Performance:
     //  (1) RecordRecoveryPreservationOverhead() marks the current Auto-Turbo
-    //      evaluation window as contaminated (HadRetryOrRollback == true) so
+    //      evaluation window as contaminated (HasRetryOrRollbackInWindow == true) so
     //      past-recovery RETR bursts cannot cause false downscale & low-worker lock.
     //  (2) Unrelated persisted ManualReviewRequired entries no longer disable
     //      WAL 3.0 fast-append for normal file uploads in a batch scope!
@@ -664,7 +664,7 @@ public sealed class Schema13UpgradeCompatibilityTests
         fakeSec = 4.0;
         bool consumed = mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(2), 8, false, out var win);
         Assert.True(consumed);
-        Assert.True(win.HadRetryOrRollback);
+        Assert.True(win.HasRetryOrRollbackInWindow);
 
         // (2) Unrelated risky entry already persisted in journal MUST NOT block WAL 3.0 fast-append for normal entries!
         using var scope = new JournalScope();

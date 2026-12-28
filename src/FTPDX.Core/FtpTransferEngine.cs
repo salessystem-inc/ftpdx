@@ -32626,13 +32626,16 @@ public class FtpTransferEngine : IAsyncDisposable
                             journalFatalMessage = lastErr ?? $"復旧ジャーナルの共通障害({retryRes.JournalFailureKind})を検知しました";
                             log($"[復旧ジャーナル共通保護停止] 転送中に共通障害を検知したため新規転送の投入を停止し、未着手ファイルを保留します（分類={retryRes.JournalFailureKind}）: {journalFatalMessage}");
                         }
-                        bool hadTransmittedBytes = job.IsUpload && jobSourceState != null && jobSourceState.HasTransmittedAnyBytes;
+                        bool hadTransmittedBytes = job.IsUpload &&
+                            (prevRep > 0 || (jobSourceState != null && jobSourceState.ProofState != UploadSourceProofState.NotYetTransmitted));
                         if (hadTransmittedBytes)
                         {
                             jobStates[jobIndex] = JobLifecycleState.Failed;
                             Interlocked.Increment(ref failed);
                             perfMonitor.RecordFileFailed();
-                            var (failedSrcId, failedProofSt) = jobSourceState!.BuildFailedItemSourceProof(job.ExpectedSourceIdentity);
+                            var (failedSrcId, failedProofSt) = jobSourceState != null
+                                ? jobSourceState.BuildFailedItemSourceProof(job.ExpectedSourceIdentity)
+                                : (job.ExpectedSourceIdentity, UploadSourceProofState.PartialTransmittedUnproven);
                             failures.Add(new FailedTransferItem(
                                 job,
                                 lastErr ?? "復旧ジャーナル共通障害（送信後の結果要確認）",
