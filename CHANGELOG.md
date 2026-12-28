@@ -1,3 +1,10 @@
+## [2.7.15] - 2026-12-28
+
+### `V2712_R3` テスト Case (3b) の正規バックアップスナップショット準備修正（Core 985 件全合格対応・本番エンジン非変更）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V2712_R3_TempResumeEnforcesLinkedPreservationRetain_VerifiedCleanupShaMismatch_AndArchivePlusRequiredPcBackup` の Case (3b) において、本番の `UpdateBackupManifestAfterAutoRecoveryStrict` が要求する正規スナップショット構造（`{snapDir}/manifest.json`・`files/` サブディレクトリ・`LocalBackupSnapshotDir` / `LocalBackupManifestPath`）を正しく用意し、`.bak` からの `RETR` 再取得ファイル（`c2.php.recovered_*`）生成・SHA-256 一致・`manifest.json` 更新・`.bak` 保持（`DELE = 0`）を検証するよう修正。
+- 本番コード（`src/`・`MainForm.cs`）・Schema 13・保全マニフェスト Schema 3 は v2.7.14 から非変更。
+
 ## [2.7.14] - 2026-12-28
 
 ### `AutoRecovery3Tests.cs` ビルドエラー 3 件（CS1739 / CS1061 ×2）解消

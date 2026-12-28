@@ -1,3 +1,10 @@
+## [2.7.15] - 2026-12-28
+
+### Fix Authentic Backup Snapshot Fixture in `V2712_R3` Case (3b) (985 Core Tests Full Pass, Production Code Unchanged)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Created an authentic backup snapshot fixture (`{snapDir}/manifest.json`, `files/` subdirectory, `LocalBackupSnapshotDir`, and `LocalBackupManifestPath`) in `V2712_R3_*` case (3b) as required by `UpdateBackupManifestAfterAutoRecoveryStrict`, verifying `.bak` `RETR` re-acquisition to `c2.php.recovered_*`, SHA-256 match, `manifest.json` update, and zero `DELE` on `.bak`.
+- Production code (`src/`, `MainForm.cs`), Journal Schema 13, and Manifest Schema 3 remain unchanged from v2.7.14.
+
 ## [2.7.14] - 2026-12-28
 
 ### Fix 3 Test Build Errors (CS1739 / CS1061 ×2) in `AutoRecovery3Tests.cs`
