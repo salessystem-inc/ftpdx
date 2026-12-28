@@ -33139,6 +33139,15 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
+        transferPoolSummary ??= new ManagedWorkerPoolSummary(
+            0, 0, 0, 0, 0, AuthFailed: false, SecurityRejected: false,
+            FatalErrorMessage: journalFatalMessage ?? batchScopeDisposeJournalError,
+            JournalFatal: Volatile.Read(ref journalFatalFlag) != 0 || !string.IsNullOrWhiteSpace(batchScopeDisposeJournalError),
+            JournalFailureKind: (JournalLoadFailureKind)Volatile.Read(ref journalFatalKindInt) != JournalLoadFailureKind.None
+                ? (JournalLoadFailureKind)Volatile.Read(ref journalFatalKindInt)
+                : batchScopeDisposeJournalKind,
+            JournalFatalMessage: journalFatalMessage ?? batchScopeDisposeJournalError);
+
         var engineFinalizeSw = Stopwatch.StartNew();
         if (turboController != null)
         {

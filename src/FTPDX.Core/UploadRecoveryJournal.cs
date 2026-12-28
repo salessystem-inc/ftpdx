@@ -1826,6 +1826,7 @@ internal static class UploadRecoveryJournal
         var lockObserver = CurrentLockWaitObserver.Value;
         var opObserver = CurrentJournalOpObserver.Value;
         var totalSw = (lockObserver != null || opObserver != null) ? Stopwatch.StartNew() : null;
+        bool enteredAction = false;
         try
         {
             if (totalSw == null)
@@ -1835,7 +1836,11 @@ internal static class UploadRecoveryJournal
                     EffectiveDirectory,
                     TimeSpan.FromSeconds(10),
                     "復旧ジャーナルのプロセス間ロックを10秒以内に取得できませんでした。",
-                    action);
+                    () =>
+                    {
+                        enteredAction = true;
+                        return action();
+                    });
             }
             return PlatformServices.CrossProcessLock.ExecuteWithLock(
                 mutexName,
@@ -1845,6 +1850,7 @@ internal static class UploadRecoveryJournal
                 () =>
                 {
                     lockObserver?.Invoke(totalSw.Elapsed);
+                    enteredAction = true;
                     return action();
                 });
         }
@@ -1853,21 +1859,22 @@ internal static class UploadRecoveryJournal
             // 既に構造化分類済みの共通ジャーナル障害または個別安全停止例外はそのまま伝播する
             throw;
         }
-        catch (TimeoutException tex)
+        catch (TimeoutException tex) when (!enteredAction)
         {
-            // v2.7.26 (N3): 通常のジャーナル API での排他ロック取得タイムアウトも構造化共通障害へ統一分類する
+            // v2.7.26 (N3) / v2.7.27: 排他ロック取得時のタイムアウトのみを構造化共通障害へ統一分類する
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
                 $"復旧ジャーナル({JournalPath})の排他ロック取得がタイムアウトしました: {tex.Message}",
                 tex,
                 journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (!enteredAction && (ex is IOException or UnauthorizedAccessException))
         {
-            // v2.7.26 (N3): ジャーナル境界で発生した生の I/O・権限障害も構造化共通障害へ統一分類する
+            // v2.7.26 (N3) / v2.7.27: 排他ロック取得境界（ロックファイル作成・オープン等）の I/O・権限障害のみを分類し、
+            // action() 内のコールバックやテストフックが送出した生 IOException は元の型で伝播させる
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
-                $"復旧ジャーナル({JournalPath})のアクセスまたは保存処理で I/O・権限障害が発生しました: {ex.Message}",
+                $"復旧ジャーナル({JournalPath})の排他ロック準備で I/O・権限障害が発生しました: {ex.Message}",
                 ex,
                 journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
         }

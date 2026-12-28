@@ -1,3 +1,13 @@
+## [2.7.27] - 2026-12-28
+
+### `UploadRecoveryJournal.ExecuteWithLock` 例外ラッピング範囲修正（`AutoRecovery2Tests` 1 件復旧）＋ `CS8602` 警告 5 件解消
+- **`src/FTPDX.Core/UploadRecoveryJournal.cs`**:
+  - `ExecuteWithLock`（L1820〜1882）に `enteredAction` フラグを導入し、排他ロック取得自体（`!enteredAction`）で発生した `TimeoutException`・`IOException`・`UnauthorizedAccessException` のみを `NonRetryableTransferException(JournalLoadFailureKind.IoOrPermissionError)` へ分類するよう修正。`action()` 内のコールバック／テストフック（`OnBeforeAtomicPreservedHandoverSaveForTest` 等）が送出した生の `IOException` を誤ってラップしないよう是正（`V2310_P1_03_AtomicHandover_ReuploadPendingToReuploadLinked_CrashBeforeSavePreservesPrior_AndResumeDetectsMainTampering` 復旧）。
+  - 保存前ディレクトリ準備・`.bak` コピー・主ファイル／WAL／世代サイドカーの各種 I/O 障害に対する `IoOrPermissionError` 分類は引き続き維持。
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - `ExecuteJobsAsync` の `try/finally` 直後に `transferPoolSummary ??= new ManagedWorkerPoolSummary(...)` の防御的フォールバックを追加し、L33145〜L33181 の `CS8602` 警告 5 件を解消。
+- v2.7.26 の N1〜N6 全修正（Core 1,017 件・Windows 47 件・Linux Secret Service 2 件・Schema 14・保全マニフェスト Schema 3）はすべて維持。
+
 ## [2.7.26] - 2026-12-28
 
 ### v2.7.25 徹底レビュー全 6 件（N1〜N6 P2×6）完全修正＆結合テスト拡充

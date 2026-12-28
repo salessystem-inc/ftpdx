@@ -1,3 +1,13 @@
+## [2.7.27] - 2026-12-28
+
+### Narrow `UploadRecoveryJournal.ExecuteWithLock` Exception Wrapping (Fix `V2310_P1_03`) & Clear 5 `CS8602` Warnings
+- **`src/FTPDX.Core/UploadRecoveryJournal.cs`**:
+  - Added `enteredAction` tracking in `ExecuteWithLock` so only lock-acquisition failures (`!enteredAction`: `TimeoutException`, `IOException`, `UnauthorizedAccessException`) are wrapped into `NonRetryableTransferException(JournalLoadFailureKind.IoOrPermissionError)`, allowing exceptions thrown by callbacks/test hooks inside `action()` (such as `OnBeforeAtomicPreservedHandoverSaveForTest`) to propagate with their original type (`V2310_P1_03_AtomicHandover_ReuploadPendingToReuploadLinked_CrashBeforeSavePreservesPrior_AndResumeDetectsMainTampering`).
+  - Existing `IoOrPermissionError` classifications on dir prep, `.bak` copy, primary/WAL/generation I/O operations remain unchanged.
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Added a defensive `transferPoolSummary ??= new ManagedWorkerPoolSummary(...)` immediately after the `try/finally` block in `ExecuteJobsAsync`, clearing all 5 `CS8602` nullable warnings.
+- All v2.7.26 N1–N6 fixes (1,017 Core tests, 47 Windows tests, 2 Linux Secret Service tests, Journal Schema 14, Manifest Schema 3) remain intact.
+
 ## [2.7.26] - 2026-12-28
 
 ### Resolve All 6 P2 Issues From v2.7.25 Deep Review (N1–N6) & Expand Regression Tests
