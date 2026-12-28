@@ -1,3 +1,10 @@
+## [2.7.31] - 2026-12-29
+
+### Fix `totalJobCount` in `V2728_F1` Test Fixture (1,023 Core Tests Full Pass, Production Code Unchanged)
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - Changed `totalJobCount: 1` to `totalJobCount: 2` in `V2728_F1_PreConnectThrottleWait_WakesImmediatelyOnJournalFatal_ZeroSecondConnect` so `RunManagedWorkerPoolWithSlotAsync` spawns both Worker A and Worker B (`Math.Min(fixedMaxWorkers, totalJobCount)`).
+- Production code (`src/`, `MainForm.cs`), Journal Schema 14, and Manifest Schema 3 remain unchanged from v2.7.28–v2.7.30.
+
 ## [2.7.30] - 2026-12-29
 
 ### Fix `V2728_F1` & `V2728_F5` Test Fixtures (1,023 Core Tests Full Pass, Production Code Unchanged)

@@ -1093,7 +1093,7 @@ public sealed class Schema13UpgradeCompatibilityTests
 
         var poolTask = AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
             jobReader: ch.Reader,
-            totalJobCount: 1,
+            totalJobCount: 2,
             fixedMaxWorkers: 2,
             controller: null,
             waitIfGloballyThrottledAsync: async tok =>

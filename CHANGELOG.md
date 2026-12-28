@@ -1,3 +1,10 @@
+## [2.7.31] - 2026-12-29
+
+### `V2728_F1` テストの `totalJobCount` 引数修正（Core 1,023 件全合格対応・本番コード非変更）
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `V2728_F1_PreConnectThrottleWait_WakesImmediatelyOnJournalFatal_ZeroSecondConnect`（L1096）で `totalJobCount: 1` を渡していたため、`RunManagedWorkerPoolWithSlotAsync` の初期ワーカー起動上限 `Math.Min(fixedMaxWorkers, totalJobCount)` が 1 となり Worker B が起動されずタイムアウトしていたフィクスチャ不備を `totalJobCount: 2` へ修正。
+- 本番コード（`src/`・`MainForm.cs`）・Schema 14・保全マニフェスト Schema 3 は v2.7.28〜v2.7.30 から非変更。
+
 ## [2.7.30] - 2026-12-29
 
 ### `V2728_F1` / `V2728_F5` テストフィクスチャ修正（Core 1,023 件全合格対応・本番コード非変更）
