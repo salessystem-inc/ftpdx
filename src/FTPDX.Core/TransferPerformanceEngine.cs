@@ -65,8 +65,10 @@ public sealed record ThrottleAdjustmentResult(
 /// </summary>
 internal sealed class WorkerClientSlot<TClient> where TClient : class
 {
+    private readonly object _slotSync = new();
     private readonly Func<TClient, CancellationToken, ValueTask> _disposeAsync;
     private TClient? _current;
+    private long _leaseVersion;
 
     public WorkerClientSlot(TClient? initialClient, Func<TClient, CancellationToken, ValueTask> disposeAsync)
     {
@@ -74,20 +76,78 @@ internal sealed class WorkerClientSlot<TClient> where TClient : class
         _disposeAsync = disposeAsync;
     }
 
-    public TClient? Current => Volatile.Read(ref _current);
+    public TClient? Current { get { lock (_slotSync) return _current; } }
+    public long LeaseVersion { get { lock (_slotSync) return _leaseVersion; } }
+
+    /// <summary>
+    /// v2.7.16 (F1): ジョブ境界・試行境界・ワーカー終了時にスロットの所有世代を進め、
+    /// 期限切れの遅延 fresh 接続が旧世代の採用権で後続ジョブの接続を置換できないよう構造的に防止する。
+    /// </summary>
+    public long AdvanceLeaseVersion()
+    {
+        lock (_slotSync)
+        {
+            return ++_leaseVersion;
+        }
+    }
 
     public async Task ReplaceAsync(TClient? newClient, CancellationToken ct = default)
     {
-        var previous = Interlocked.Exchange(ref _current, newClient);
+        TClient? previous;
+        lock (_slotSync)
+        {
+            previous = _current;
+            _current = newClient;
+            _leaseVersion++;
+        }
         if (previous != null && !ReferenceEquals(previous, newClient))
         {
             try { await _disposeAsync(previous, ct); } catch { }
         }
     }
 
+    /// <summary>
+    /// v2.7.16 (F1): 「期待する旧クライアント一致 かつ 所有世代一致 かつ 追加有効性チェック」を
+    /// 単一ロック内で原子的に検証・置換する。期限切れ・別ジョブ移行・ワーカー退出後の遅延採用を完全阻止する。
+    /// </summary>
+    public async Task<bool> TryReplaceIfCurrentAndVersionAsync(
+        TClient? expectedCurrent,
+        long expectedLeaseVersion,
+        TClient? newClient,
+        Func<bool>? isStillAuthorized = null,
+        CancellationToken ct = default)
+    {
+        TClient? previous;
+        lock (_slotSync)
+        {
+            if (_leaseVersion != expectedLeaseVersion || !ReferenceEquals(_current, expectedCurrent))
+            {
+                return false;
+            }
+            if (isStillAuthorized != null && !isStillAuthorized())
+            {
+                return false;
+            }
+            previous = _current;
+            _current = newClient;
+            _leaseVersion++;
+        }
+        if (previous != null && !ReferenceEquals(previous, newClient))
+        {
+            try { await _disposeAsync(previous, ct); } catch { }
+        }
+        return true;
+    }
+
     public async Task DisposeCurrentAsync(CancellationToken ct = default)
     {
-        var previous = Interlocked.Exchange(ref _current, null);
+        TClient? previous;
+        lock (_slotSync)
+        {
+            previous = _current;
+            _current = null;
+            _leaseVersion++;
+        }
         if (previous != null)
         {
             try { await _disposeAsync(previous, ct); } catch { }
@@ -95,11 +155,19 @@ internal sealed class WorkerClientSlot<TClient> where TClient : class
     }
 
     /// <summary>
-    /// v2.7.5 (P2-02): 隔離マネージャー (QuarantineClientUntilCompleted) へ破棄責任を一元移管する際に
-    /// 二重破棄を避けてスロットから切り離す。
+    /// v2.7.5 (P2-02) / v2.7.16 (F1): 隔離マネージャー (QuarantineClientUntilCompleted) へ破棄責任を一元移管する際に
+    /// 二重破棄を避けてスロットから切り離しつつ所有世代を進める。
     /// </summary>
     public TClient? DetachWithoutDispose()
-        => Interlocked.Exchange(ref _current, null);
+    {
+        lock (_slotSync)
+        {
+            var prev = _current;
+            _current = null;
+            _leaseVersion++;
+            return prev;
+        }
+    }
 
     /// <summary>
     /// P2-01 (v2.0.1): 正常完了したワーカー終了時のみアイドルプールへ健全接続を返却し、
@@ -109,7 +177,13 @@ internal sealed class WorkerClientSlot<TClient> where TClient : class
         Func<TClient, CancellationToken, ValueTask<bool>>? tryReturnForReuseAsync,
         CancellationToken ct = default)
     {
-        var previous = Interlocked.Exchange(ref _current, null);
+        TClient? previous;
+        lock (_slotSync)
+        {
+            previous = _current;
+            _current = null;
+            _leaseVersion++;
+        }
         if (previous == null) return;
         bool returned = false;
         if (tryReturnForReuseAsync != null)

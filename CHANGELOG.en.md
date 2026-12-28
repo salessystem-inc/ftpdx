@@ -1,3 +1,23 @@
+## [2.7.16] - 2026-12-28
+
+### Resolve All 7 Issues From v2.7.15 Deep Review (F1 P1×1, F2–F7 P2×6) & Expand Integration Tests
+- **F1 (P1) Prevent Late Adoption of Expired Fresh Probe Client (`TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - Added lock-synchronized `LeaseVersion` / `AdvanceLeaseVersion()` and atomic `TryReplaceIfCurrentAndVersionAsync(expectedCurrent, expectedLeaseVersion, newClient, isStillAuthorized)` to `WorkerClientSlot<TClient>`.
+  - Tracked per-probe adoption tickets across `UploadFileAtomicSafeAsync`, `EnsureMainStillAbsentBeforeFinalSwapAsync`, and `ExecuteJobsAsync`, immediately revoking adoption and releasing `_freshSwapProbeGate` on timeout, cancellation, or attempt end so late fresh probes never dispose or replace a subsequent job's active connection.
+- **F2 (P2) Transfer `PendingTask` Ownership & Quarantine Before Throwing on User Cancel (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - Added `onAbandonedPendingTask` to `BoundedStageTimeoutExecutor.ExecuteAsync`, invoking unobserved-fault registration and quarantine handoff *before* `userCt.ThrowIfCancellationRequested()` whenever an operation remains non-cooperatively running, preventing `finally` cleanup from calling `DeleteFileAsync` on hung clients.
+- **F3 (P2) Link `userCt` to Pre-Publish TEMP Resume Probes & Guard Rename (`FtpTransferEngine.cs`)**:
+  - Linked `prePublishCts = CreateLinkedTokenSource(userCt, reuploadBudgetCts.Token)` across all pre-Rename checks in `TryRecoverBlockingEntryForReuploadAsync` and enforced `userCt.ThrowIfCancellationRequested()` immediately before `RenameAsync`, while preserving bounded post-rename safety completion once `RenameAsync` has been issued.
+- **F4 (P2) Enforce `allowSharedParentListing: false` on Re-Backup `afterProbe` & Download Final Skip (`FtpTransferEngine.cs`)**:
+  - Explicitly passed `allowSharedParentListing: false` to `afterProbe` in `VerifyOrRebackupBeforeOverwriteAsync` and `liveProbe` in download final skip verification.
+- **F5 (P2) Restore Single-RPC 5-Arg `ProbeRemoteFileMetadataAtomicAsync` for SFTP, WebDAV & S3 (`RemoteStorageClients.cs`)**:
+  - Implemented the 5-argument `ProbeRemoteFileMetadataAtomicAsync` overload on `SftpRemoteStorageClient`, `WebDavRemoteStorageClient`, and `S3RemoteStorageClient`, restoring single-RPC dispatch (`LSTAT` / `PROPFIND` / `HEAD` = 1, `FromSingleAtomicCommand = true`) through `IRemoteStorageClient`.
+- **F6 (P2) Preserve Upload Byte Credit Across Worker Requeue (`FtpTransferEngine.cs`)**:
+  - Kept upload `jobReportedStreamBytes[jobIndex]` intact across `AbortedByLimitForRequeue` so subsequent verify-only completion (`PublishedAndVerified`) never double-counts measured bytes or fabricates retried bytes.
+- **F7 (P2) Persistent Capability-Probe Cleanup Tickets & Production Reclaimer (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - Implemented crash-safe persistent `CapabilityProbeCleanupStore` (`capability_probe_cleanup_tickets.json`, bounded to 256 entries, exponential backoff, `DirectoryConflict` hold) and wired `DrainPendingCapabilityProbeCleanupAsync` (coordinated with `_inFlightPathGuard.IsPathQuarantined`) into production `ConnectAsync`.
+- **CI & Tests (985 -> 990 Core Tests, 47 Windows Tests + Windows TRX Artifact Upload)**.
+
 ## [2.7.15] - 2026-12-28
 
 ### Fix Authentic Backup Snapshot Fixture in `V2712_R3` Case (3b) (985 Core Tests Full Pass, Production Code Unchanged)

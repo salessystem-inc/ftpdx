@@ -4444,6 +4444,15 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         }
     }
 
+    /// <summary>v2.7.16 (F5): 5引数版オーバーロードを各プロトコル固有の単一往復プローブへ直接委譲する。</summary>
+    public Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
+        string remotePath,
+        bool isManagedInternalTempFile,
+        bool parentDirGuaranteedAccessible,
+        bool allowSharedParentListing,
+        CancellationToken ct)
+        => ProbeRemoteFileMetadataAtomicAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, ct);
+
     public async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
         string remotePath,
         bool isManagedInternalTempFile,
@@ -6144,6 +6153,15 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         }
     }
 
+    /// <summary>v2.7.16 (F5): 5引数版オーバーロードを各プロトコル固有の単一往復プローブへ直接委譲する。</summary>
+    public Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
+        string remotePath,
+        bool isManagedInternalTempFile,
+        bool parentDirGuaranteedAccessible,
+        bool allowSharedParentListing,
+        CancellationToken ct)
+        => ProbeRemoteFileMetadataAtomicAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, ct);
+
     public async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
         string remotePath,
         bool isManagedInternalTempFile,
@@ -7504,6 +7522,15 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             _onS3WireCommandObservation(new WireCommandObservation(verb, IsCommandSent: false, code, IsFinalReply: true, dur, dur, IsSyntheticStatusCode: isSyntheticCode));
         }
     }
+
+    /// <summary>v2.7.16 (F5): 5引数版オーバーロードを各プロトコル固有の単一往復プローブへ直接委譲する。</summary>
+    public Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
+        string remotePath,
+        bool isManagedInternalTempFile,
+        bool parentDirGuaranteedAccessible,
+        bool allowSharedParentListing,
+        CancellationToken ct)
+        => ProbeRemoteFileMetadataAtomicAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, ct);
 
     public async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
         string remotePath,

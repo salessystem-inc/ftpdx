@@ -672,13 +672,13 @@ public sealed class AutoRecovery3Tests : IDisposable
         var rep = mon.BuildFinalReport(5, completedOverride: 10, transferredBytesOverride: 1024 * 1024);
 
         string txt = rep.FormatTextReport();
-        Assert.Contains("Auto-Recovery 3.0 (2.7.15/PlainFtp)", txt);
+        Assert.Contains("Auto-Recovery 3.0 (2.7.16/PlainFtp)", txt);
         Assert.Contains("BgRecovered=12", txt);
         Assert.Contains("421:1", txt);
 
         using var doc = JsonDocument.Parse(rep.ToJson());
         var ar3Json = doc.RootElement.GetProperty("autoRecovery3");
-        Assert.Equal("2.7.15", ar3Json.GetProperty("appVersion").GetString());
+        Assert.Equal("2.7.16", ar3Json.GetProperty("appVersion").GetString());
         Assert.Equal(8, ar3Json.GetProperty("peakActiveTransferWorkers").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("recoveryExtraConnections").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("actualConflictStops").GetInt32());
@@ -689,7 +689,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
+    // v2.7.16 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
     //                when global AutoRecoveryMode == Standard, across Connect, Upload,
     //                Pre-Reupload, and OnDemand recovery (including StrictConfirm bookmarks)!
     // =========================================================================
@@ -777,7 +777,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
+    // v2.7.16 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
     //                appeared remote files AND re-backs up third-party updates after backup!
     // =========================================================================
     [Fact]
@@ -878,7 +878,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-03 & P2-03:
+    // v2.7.16 P1-03 & P2-03:
     //   - P1-03: Unproved initial failure + same-size/same-timestamp content B mutation -> NOT auto-retried
     //   - P2-03: Approving 1 modified file out of 100 failed items preserves all 99 unchanged identities!
     // =========================================================================
@@ -945,7 +945,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01 & P2-02:
+    // v2.7.16 P2-01 & P2-02:
     //   - P2-01: Per-path background coordinator waits >2s for conflicting path claim release,
     //            lets non-conflicting paths proceed immediately, covers preview/retry via ExecuteJobsAsync
     //   - P2-02: 95 entries hitting connect failure or budget timeout report EXACT unprocessed counts
@@ -1090,7 +1090,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-01 (Integration + Fault Injection):
+    // v2.7.16 P1-01 (Integration + Fault Injection):
     //   1) Job #1 succeeds (sets client LastUploadedStreamSha256Record), then Job #2 fails
     //      BEFORE STOR -> Job #2 MUST NOT inherit Job #1's SHA-256 (SourceIdentity == null)!
     //   2) Job #3 fails on attempt 1 with transient 421, local file mutates BEFORE internal
@@ -1192,7 +1192,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-02 (Integration):
+    // v2.7.16 P1-02 (Integration):
     //   1) FailedTransferItem with ONLY SourceIdentity (Job.ExpectedSourceIdentity == null):
     //      RetryFailedItemsAsync propagates SourceIdentity -> ExpectedSourceIdentity and blocks if mutated!
     //   2) After ApproveChangedSourcesForManualRetry locks in NEW identity, a SECOND mutation
@@ -1285,7 +1285,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01 & P2-02 (Integration):
+    // v2.7.16 P2-01 & P2-02 (Integration):
     //   1) WebDAV basePath & S3 bucket canonical exclusion keys match between virtual TransferJob
     //      and canonical UploadJournalEntry, and isolate distinct sessions / servers!
     //   2) Real loopback FTP: connecting with >32 pending entries starts background recovery,
@@ -1390,7 +1390,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-03 & P2-04 (Integration + Fault Injection):
+    // v2.7.16 P2-03 & P2-04 (Integration + Fault Injection):
     //   1) P2-03: DirectOverwriteFast hits transient 421/Unknown during pre-check -> falls back
     //      cleanly to safe two-stage upload and succeeds with exact SHA-256!
     //   2) P2-03: DirectOverwriteFast where post-STOR SIZE fails -> surfaces DirectOverwriteUnverifiedSizeCount == 1!
@@ -1571,7 +1571,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-01 (Integration + Fault Injection):
+    // v2.7.16 P1-01 (Integration + Fault Injection):
     //   1) Attempt 1 streams full file -> server fails post-EOF with 450 -> local file mutated to
     //      EXACT SAME SIZE & EXACT SAME TIMESTAMPS (different content) -> internal retry attempt 2
     //      MUST detect SHA-256 mismatch and stop safely without uploading mutated content!
@@ -1700,7 +1700,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-02:
+    // v2.7.16 P1-02:
     //   Manual retry approval captures DetectedCurrentIdentity when confirmation opens and re-verifies on approval:
     //   - Unchanged file -> stays in ApprovedItems with original identity intact
     //   - Validly approved changed file -> stays in ApprovedItems with NEW SHA-256 locked in
@@ -1789,7 +1789,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01 & P2-02 (Integration):
+    // v2.7.16 P2-01 & P2-02 (Integration):
     //   1) P2-02: 1 conflicting file held by background recovery claim for 1.8s MUST NOT block
     //      14 non-conflicting files in the same batch; non-conflicting files complete immediately
     //      while the conflicting job is deferred off worker threads and runs as soon as claim releases!
@@ -1930,7 +1930,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-03:
+    // v2.7.16 P2-03:
     //   Unified dispositions-driven progress notifications & final breakdown on 95 mixed entries
     //   (AutoResolved + AutoReverifiable + ManualReview + InProgressOtherProcess + PreservationProtected):
     //   TotalCount == 95, RemainingCount == TotalUnresolvedCount == 95 - AutoResolvedCount,
@@ -2041,7 +2041,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-01 (Integration + Fault Injection + Worker Requeue State):
+    // v2.7.16 P1-01 (Integration + Fault Injection + Worker Requeue State):
     //   1) Attempt 1 fails BEFORE sending any data (450 before 150), Attempt 2 starts partial
     //      transfer and aborts data socket before EOF (426) -> Attempt 3 MUST stop safely!
     //   2) Attempt 1 fails BEFORE sending data (450), Attempt 2 streams full original content ->
@@ -2181,7 +2181,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01 & P2-02 (Integration + Race Injection):
+    // v2.7.16 P2-01 & P2-02 (Integration + Race Injection):
     //   1) P2-01: Inject StopBackgroundConnectRecoveryAsync (disconnect / manual recovery) RIGHT AFTER
     //      TryResumeBackgroundRecoveryIfNeeded decides to resume -> generation fence MUST block orphan task launch!
     //   2) P2-02: Auth failure (530) or SecurityRejected stop MUST suppress AllActiveTransferBatchesReleased
@@ -2325,7 +2325,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-03 (Scale O(n) + Unprocessed vs Evaluated Separation + Progress Throttling):
+    // v2.7.16 P2-03 (Scale O(n) + Unprocessed vs Evaluated Separation + Progress Throttling):
     //   1) 100,000-entry AutoRecovery3DispositionTracker transitions + O(1) snapshots complete
     //      well under 2s (O(n) vs old O(n^2)), strictly separating UnprocessedCount from
     //      TransientReverifyPendingCount and EvaluatedCount!
@@ -2453,7 +2453,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-01 (End-to-End Integration + Fault Injection):
+    // v2.7.16 P1-01 (End-to-End Integration + Fault Injection):
     //   1) Full SHA-256 proven on attempt 1 -> post-EOF same-size/same-timestamp mutation ->
     //      attempt 2 stops with NonRetryableSafetyStop -> Failures[0] MUST preserve ORIGINAL
     //      SHA-256 + SourceProofState.SourceMutationDetected -> auto-retry blocked, manual retry
@@ -2555,7 +2555,7 @@ public sealed class AutoRecovery3Tests : IDisposable
 
             Assert.Equal(0, res2.Completed);
             Assert.Equal(1, res2.Failed);
-            Assert.Equal(1, Volatile.Read(ref p2Body)); // v2.7.15: single-shot wire guard prevents hidden FluentFTP STOR #2!
+            Assert.Equal(1, Volatile.Read(ref p2Body)); // v2.7.16: single-shot wire guard prevents hidden FluentFTP STOR #2!
             var failPartial = Assert.Single(res2.Failures);
             Assert.Equal(TransferFailureKind.NonRetryableSafetyStop, failPartial.FailureKind);
             Assert.Null(failPartial.SourceIdentity);
@@ -2690,7 +2690,7 @@ public sealed class AutoRecovery3Tests : IDisposable
         Assert.Equal(UploadSourceProofState.PartialTransmittedUnproven, workerFailItem.SourceProofState);
         Assert.Single(FtpTransferEngine.DetectChangedUploadSourcesForManualRetry(new[] { workerFailItem }));
 
-        // (4) v2.7.15: HashingReadStream(blockRewindAfterRead: true) blocks hidden library retry rewinds after partial read!
+        // (4) v2.7.16: HashingReadStream(blockRewindAfterRead: true) blocks hidden library retry rewinds after partial read!
         using var msGuard = new MemoryStream(Encoding.UTF8.GetBytes("PARTIAL_STREAM_GUARD_PAYLOAD_123456"));
         using var hrsGuard = new HashingReadStream(msGuard, blockRewindAfterRead: true);
         hrsGuard.Position = 0; // Pre-read no-op is allowed
@@ -2702,7 +2702,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01 (Race Injection):
+    // v2.7.16 P2-01 (Race Injection):
     //   1) StopBackgroundConnectRecoveryAsync interrupts right AFTER CTS registration and
     //      BEFORE _backgroundRecoveryTask registration -> task MUST NOT register or emit start progress!
     //   2) StopBackgroundConnectRecoveryAsync interrupts right BEFORE completion commit ->
@@ -2809,7 +2809,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-02 (Integration + Fault Injection):
+    // v2.7.16 P2-02 (Integration + Fault Injection):
     //   1) Pre-upload backup hits 530 Auth Failed -> HandleSessionFatalAuthOrSecurityStopAsync suppresses
     //      background recovery and prevents coordinator fence release from relaunching recovery!
     //   2) RecoverPendingJournalEntriesAsync encountering 530 Auth Failed returns FatalAuthFailed == true,
@@ -2946,7 +2946,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 Helpers: Mock fast-temp client (for non-throwing FtpStatus.Failed)
+    // v2.7.16 Helpers: Mock fast-temp client (for non-throwing FtpStatus.Failed)
     // and real loopback Explicit FTPS server (self-signed RSA-2048 X509 cert)
     // =========================================================================
     private sealed class FakeFastTempUploadClient : IRemoteStorageClient
@@ -3275,7 +3275,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-01 (Part 1): Fast-temp upload guard blocks fallback on BOTH
+    // v2.7.16 P1-01 (Part 1): Fast-temp upload guard blocks fallback on BOTH
     // FtpStatus.Failed return values AND exceptions whenever BytesRead > 0,
     // preserves proof record without clearing, and separates BytesRead from HashedBytes!
     // =========================================================================
@@ -3359,7 +3359,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-01 (Part 2):
+    // v2.7.16 P1-01 (Part 2):
     //   1) Real Auto-Command 2.0 ON fast TEMP path (UploadTempFileFastAsync):
     //      full send + 450 + same-size/same-ts local mutation -> blocks without fallback overwrite!
     //   2) Real Explicit FTPS loopback (TLS control + TLS data):
@@ -3521,7 +3521,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01: Connect-time synchronous recovery AND manual batch recovery
+    // v2.7.16 P2-01: Connect-time synchronous recovery AND manual batch recovery
     // propagate FatalAuthFailed (530) and FatalSecurityRejected (TLS/cert error)
     // to HandleSessionFatalAuthOrSecurityStopAsync and NEVER launch background recovery!
     // =========================================================================
@@ -3706,7 +3706,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-02: Unchanged file manual retry (RetryOrigin = ManualUserRetry)
+    // v2.7.16 P2-02: Unchanged file manual retry (RetryOrigin = ManualUserRetry)
     // resolves recovery journal via on-demand recovery while enforcing SHA-256,
     // whereas unattended auto-retry (UnattendedAutoRetry) stays strictly blocked!
     // =========================================================================
@@ -3847,7 +3847,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-03: Compound failure during pre-upload backup (530 Auth Failure
+    // v2.7.16 P2-03: Compound failure during pre-upload backup (530 Auth Failure
     // + manifest.json save failure) MUST run HandleSessionFatalAuthOrSecurityStopAsync
     // and preserve AuthFailed=true on both UploadBackupSummary and TransferResult!
     // =========================================================================
@@ -3936,7 +3936,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01: Feeding an UnattendedAutoRetry failure item DIRECTLY into
+    // v2.7.16 P2-01: Feeding an UnattendedAutoRetry failure item DIRECTLY into
     // ManualUserRetry MUST update RetryOrigin to ManualUserRetry, resolve the
     // recovery journal via safe on-demand recovery, preserve SHA-256 mutation
     // detection, and keep unattended auto-retry strictly blocked!
@@ -4087,7 +4087,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-02: Post-connect auth & security rejections (FTP 530 on probe,
+    // v2.7.16 P2-02: Post-connect auth & security rejections (FTP 530 on probe,
     // WebDAV 401 on PROPFIND, S3 401/ExpiredToken on HEAD/List, TLS cert / SSH
     // host key rejection in probes & fast-temp fallback) propagate cleanly to
     // FatalAuthFailed / FatalSecurityRejected without misclassifying per-file
@@ -4458,7 +4458,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01: File names / remote paths like /assets/certificate.png,
+    // v2.7.16 P2-01: File names / remote paths like /assets/certificate.png,
     // /js/fingerprint.js, /documents/証明書.pdf MUST NOT be misclassified as
     // session-fatal security rejections, while genuine auth / cert / host-key /
     // plaintext-downgrade rejections continue to trigger fatal stops!
@@ -4519,7 +4519,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-02: S3 bucket-root HEAD check distinguishes 200, 404, 401,
+    // v2.7.16 P2-02: S3 bucket-root HEAD check distinguishes 200, 404, 401,
     // 403 ExpiredToken (throws RemoteAuthenticationException), and
     // 403 AccessDenied (returns Unknown without session-wide fatal stop)!
     // =========================================================================
@@ -4617,7 +4617,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-03: Shared DialogLayoutPolicy clamps EVERY popup (Avalonia
+    // v2.7.16 P2-03: Shared DialogLayoutPolicy clamps EVERY popup (Avalonia
     // logical DIP & WinForms physical px) inside working area across all target
     // resolutions (1280x720..3840x2160) and DPI scales (100%..250%)!
     // =========================================================================
@@ -4676,7 +4676,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01: Paths containing whitespace AND security-like words
+    // v2.7.16 P2-01: Paths containing whitespace AND security-like words
     // (/assets/my host key backup.txt, /docs/old certificate validation notes.pdf,
     // /documents/古い 証明書検証 資料.pdf) MUST NEVER be misclassified as fatal
     // security rejections — including real WebDAV PROPFIND 403/500 responses!
@@ -4795,7 +4795,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-02: DialogMonitorSignature detects same-DPI monitor change
+    // v2.7.16 P2-02: DialogMonitorSignature detects same-DPI monitor change
     // (different resolution/work-area) while skipping redundant reclamps on same monitor!
     // =========================================================================
     [Fact]
@@ -4815,7 +4815,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01: S3 bucket-prefixed whitespace paths (CopyObject ETag /
+    // v2.7.16 P2-01: S3 bucket-prefixed whitespace paths (CopyObject ETag /
     // size mismatch / missing dest) AND WebDAV 207 Multi-Status failures with
     // whitespace security-like paths MUST NEVER be misclassified as fatal
     // security rejections, while genuine cert/host-key/plaintext rejections stay fatal!
@@ -4872,7 +4872,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-02: ComputeResponsiveRecoveryPaneHeights guarantees non-zero
+    // v2.7.16 P2-02: ComputeResponsiveRecoveryPaneHeights guarantees non-zero
     // usable heights for Entries, Candidates, AND Detail even on 1280x720@200%
     // (292 DIP height), while preserving spacious heights on 1920x1080@100%!
     // =========================================================================
@@ -4902,7 +4902,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01: S3 error XML <Message> containing whitespace security-like
+    // v2.7.16 P2-01: S3 error XML <Message> containing whitespace security-like
     // file paths (e.g. 500 InternalError: Failed to copy 'mybucket/assets/old
     // host key backup.txt' or CopyObject Error XML) MUST NEVER be misclassified
     // as a session-fatal security rejection, while structured S3 auth codes
@@ -5047,7 +5047,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-02 & P2-03: Compact tabbed mode triggers when 3-pane practical
+    // v2.7.16 P2-02 & P2-03: Compact tabbed mode triggers when 3-pane practical
     // minimum heights cannot fit (e.g. 1280x720 @ 200%/250%), and detail strip
     // synchronization clears stale details on deselection / empty reload / tab switch!
     // =========================================================================
@@ -5094,7 +5094,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01: Exact boundary values (minTotal-1, minTotal, minTotal+1)
+    // v2.7.16 P2-01: Exact boundary values (minTotal-1, minTotal, minTotal+1)
     // across 100%, 150%, 200%, 250% DPI MUST enforce minimum-first allocation
     // so every single pane meets its practical minimum whenever normal 3-pane
     // mode is chosen, and Avalonia dynamic warning expansion without window
@@ -5166,7 +5166,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-02: Async inspection result for entry A arriving after user
+    // v2.7.16 P2-02: Async inspection result for entry A arriving after user
     // switched selection to entry B MUST NOT overwrite B's view; reload MUST
     // re-select the same entry ID if still present; compact subtabs MUST sync!
     // =========================================================================
@@ -5209,7 +5209,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01: Warning text changing from short -> long (and long -> short)
+    // v2.7.16 P2-01: Warning text changing from short -> long (and long -> short)
     // WITHOUT changing window size and BEFORE layout re-measurement completes
     // (stale measuredWarningHeight=26 DIP!) MUST switch to compact immediately
     // via measuredLayoutIsCurrent:false AND reflect delayed layout measurements!
@@ -5269,7 +5269,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-02: Single & batch inspection failure MUST invalidate stale
+    // v2.7.16 P2-02: Single & batch inspection failure MUST invalidate stale
     // cache entries so deselect/reselect never resurrects pre-failure results,
     // without touching unrelated verified entries or another selected entry!
     // =========================================================================
@@ -5317,7 +5317,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-01: TransferStageWatchdog tracks per-worker stages, emits
+    // v2.7.16 P1-01: TransferStageWatchdog tracks per-worker stages, emits
     // 5-second heartbeat summaries without silent hangs, computes dynamic RTT
     // stage timeout budgets, and never puts a short total cap on large STOR/RETR!
     // =========================================================================
@@ -5361,7 +5361,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-02 & P1-03: In StandardSafe mode, PostPublishVerify stage
+    // v2.7.16 P1-02 & P1-03: In StandardSafe mode, PostPublishVerify stage
     // timeout AND FinalSwapPreCheck transient unknown BOTH mark
     // IsTransientDeferredRecoverable=true so ManagedWorkerPool queues them for
     // in-batch deferred reverify instead of permanent failure, while preserving OLD!
@@ -5422,14 +5422,14 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-04: Eliminate duplicate SIZE after FileExists==false AND recognize
+    // v2.7.16 P1-04: Eliminate duplicate SIZE after FileExists==false AND recognize
     // Pure-FTPd / Plesk 550 not-found replies ("Can't check for file existence",
     // "cannot stat") to cut wire commands dramatically!
     // =========================================================================
     [Fact]
     public async Task V270_P1_04_AutoCommand_EliminatesDuplicateSizeOnNotFoundAndClassifiesPleskPureFtpd550()
     {
-        // (1) v2.7.15 (P1-01): Ambiguous 550 replies ("Can't check for file existence" / "cannot stat") MUST NOT be
+        // (1) v2.7.16 (P1-01): Ambiguous 550 replies ("Can't check for file existence" / "cannot stat") MUST NOT be
         //     classified as ConfirmedNotFound; only definitive not-found messages pass IsExplicitPositiveFtpNotFoundMessage!
         Assert.False(FtpTransferEngine.IsExplicitPositiveFtpNotFoundMessage("Can't check for file existence"));
         Assert.False(FtpTransferEngine.IsExplicitPositiveFtpNotFoundMessage("Cannot check for file existence"));
@@ -5463,7 +5463,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-05: Auto-Turbo recovers from temporary 1-worker collapse once
+    // v2.7.16 P1-05: Auto-Turbo recovers from temporary 1-worker collapse once
     // clean windows resume (without confirmed server cap), while respecting
     // hasConfirmedServerCap==true when the server truly allows only 1 connection!
     // =========================================================================
@@ -5511,7 +5511,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15: Audit-hardening regression test covering:
+    // v2.7.16: Audit-hardening regression test covering:
     //   1) PostPublishVerify timeout sets RequiresClientReset=true and propagates
     //      through ExecuteWithRetryDetailedAsync so timed-out sockets are never reused
     //   2) DirectSwap with unverified published size (-1) in StandardSafe defers
@@ -5604,7 +5604,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-01: Ambiguous 550 ("Can't check for file existence" / "cannot stat")
+    // v2.7.16 P1-01: Ambiguous 550 ("Can't check for file existence" / "cannot stat")
     // on an EXISTING file MUST NEVER return NotFound; resolves accurately via
     // shared parent listing without per-file CWD/SIZE/MLSD storm, while explicit
     // "No such file" still fast-paths in 1 command!
@@ -5664,7 +5664,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-02: Deferred reverify expiration preserves SourceIdentity
+    // v2.7.16 P1-02: Deferred reverify expiration preserves SourceIdentity
     // (proven SHA-256) and SourceProofState on FailedTransferItem!
     // =========================================================================
     [Fact]
@@ -5723,7 +5723,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-01: PublishedAndVerified & TempReadyForCommit resume from real
+    // v2.7.16 P2-01: PublishedAndVerified & TempReadyForCommit resume from real
     // journal & real loopback FTP WITHOUT issuing a 2nd STOR, while a prior-session
     // legacy journal entry is NOT misclassified as PublishedAndVerified!
     // =========================================================================
@@ -5879,7 +5879,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-02: Non-cooperative hung task (ignores CancellationToken) is
+    // v2.7.16 P2-02: Non-cooperative hung task (ignores CancellationToken) is
     // bounded cleanly by BoundedStageTimeoutExecutor, hands actual PendingTask
     // to quarantine without double-dispose, blocks ONLY the quarantined path,
     // and lets non-conflicting paths proceed immediately!
@@ -5926,7 +5926,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-03 & P2-04: DirectOverwriteCapabilityCache probes once via
+    // v2.7.16 P2-03 & P2-04: DirectOverwriteCapabilityCache probes once via
     // Single-Flight, never misclassifies transient errors as ConfirmedUnsupported,
     // and AutoRecovery3SessionDiagnostics tracks real concurrent connections,
     // stage wire commands, and watchdog metrics accurately!
@@ -5986,7 +5986,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-01: Real UploadPathsAsync end-to-end test!
+    // v2.7.16 P1-01: Real UploadPathsAsync end-to-end test!
     // Same persistent FTP connection:
     //   1) Batch 1 publishes content A, leaving OldCleanupPending journal behind.
     //   2) Local file is edited to SAME SIZE, DIFFERENT CONTENT B.
@@ -6069,7 +6069,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-02: OldStagedConfirmed TEMP resume MUST preserve server archive
+    // v2.7.16 P1-02: OldStagedConfirmed TEMP resume MUST preserve server archive
     // (.bak AND trash folder) with ZERO DELE issued to the archive, AND MUST keep
     // OldCleanupPending journal tracking if managed .ftpdxold probe is Unknown!
     // =========================================================================
@@ -6219,7 +6219,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P1-03 & P2-01: Non-cooperative hang in OLD cleanup (Completed file!),
+    // v2.7.16 P1-03 & P2-01: Non-cooperative hang in OLD cleanup (Completed file!),
     // StrictSafe PostPublishVerify, AND TempVerify all trigger independent client
     // quarantine with actual PendingTask & single-dispose onDisposed callback!
     // =========================================================================
@@ -6327,7 +6327,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-02: Unknown capability result is shared across 8 concurrent workers
+    // v2.7.16 P2-02: Unknown capability result is shared across 8 concurrent workers
     // with cooldown (1 probe total, NOT 8 serial probes!), resets on generation bump,
     // and HTTP 429/503 + FTP 550 Permission denied NEVER learn ConfirmedUnsupported!
     // =========================================================================
@@ -6382,7 +6382,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.7.15 P2-03 & P2-05: Production FtpRemoteStorageClient uses shared parent
+    // v2.7.16 P2-03 & P2-05: Production FtpRemoteStorageClient uses shared parent
     // listing on ambiguous MLST 550 (cutting per-file CWD/SIZE/MLSD commands!),
     // AND AutoRecovery3SessionDiagnostics distinguishes null (unmeasured) vs
     // measured UI log flush lag!
@@ -6948,6 +6948,11 @@ public sealed class AutoRecovery3Tests : IDisposable
     [Fact]
     public async Task V2712_R5_CapabilityProbeTotalDeadline_BoundsNonCooperativeStorAndRenameAcross8WorkersAndTracksLeftovers()
     {
+        string prevCapDir = CapabilityProbeCleanupStore.DirectoryOverride ?? "";
+        CapabilityProbeCleanupStore.DirectoryOverride = Path.Combine(_tempRoot, "cap_r5");
+        CapabilityProbeCleanupStore.ClearAllForTest();
+        try
+        {
         var conn = new FtpConnectionInfo("v2712-r5.example.com", 21, "u", "p", EncryptionOption.PlainFtp);
         string siteKey = FtpTransferEngine.BuildSiteKey(conn);
 
@@ -6993,6 +6998,12 @@ public sealed class AutoRecovery3Tests : IDisposable
         Assert.NotNull(quarantinedPending2);
         Assert.True(sw2.Elapsed < TimeSpan.FromSeconds(3));
         hungRename.TrySetResult();
+        }
+        finally
+        {
+            CapabilityProbeCleanupStore.ClearAllForTest();
+            CapabilityProbeCleanupStore.DirectoryOverride = string.IsNullOrEmpty(prevCapDir) ? null : prevCapDir;
+        }
     }
 
     [Fact]
@@ -7046,5 +7057,393 @@ public sealed class AutoRecovery3Tests : IDisposable
         Assert.Equal(0, diag.CurrentConcurrentConnections);
         Assert.Equal(1, diag.BuildSnapshot().PeakConcurrentConnections);
         hungOp.TrySetResult();
+    }
+
+    [Fact]
+    public async Task V2716_F1_ExpiredFreshProbeLateCompletion_NeverDisposesOrReplacesSubsequentJobConnectionC()
+    {
+        var connA = new HungCapabilityProbeClient();
+        var connC = new HungCapabilityProbeClient();
+        var freshLateA = new HungCapabilityProbeClient();
+
+        var slot = new WorkerClientSlot<IRemoteStorageClient>(
+            connA,
+            async (c, _) => await c.DisposeAsync());
+
+        long jobALeaseVersion = slot.AdvanceLeaseVersion();
+        int jobAAlive = 1;
+
+        Volatile.Write(ref jobAAlive, 0);
+        slot.AdvanceLeaseVersion();
+        await slot.ReplaceAsync(connC);
+        Assert.Same(connC, slot.Current);
+        Assert.Equal(1, Volatile.Read(ref connA.DisposeCalls));
+        Assert.Equal(0, Volatile.Read(ref connC.DisposeCalls));
+
+        bool adopted = await slot.TryReplaceIfCurrentAndVersionAsync(
+            expectedCurrent: connA,
+            expectedLeaseVersion: jobALeaseVersion,
+            newClient: freshLateA,
+            isStillAuthorized: () => Volatile.Read(ref jobAAlive) != 0);
+
+        Assert.False(adopted);
+        Assert.Same(connC, slot.Current);
+        Assert.Equal(0, Volatile.Read(ref connC.DisposeCalls));
+
+        long oldVersionBeforeAdvance = slot.LeaseVersion;
+        slot.AdvanceLeaseVersion();
+        bool adoptedSameRefWrongVersion = await slot.TryReplaceIfCurrentAndVersionAsync(
+            expectedCurrent: connC,
+            expectedLeaseVersion: oldVersionBeforeAdvance,
+            newClient: freshLateA);
+        Assert.False(adoptedSameRefWrongVersion);
+        Assert.Same(connC, slot.Current);
+        Assert.Equal(0, Volatile.Read(ref connC.DisposeCalls));
+
+        await freshLateA.DisposeAsync();
+        Assert.Equal(1, Volatile.Read(ref freshLateA.DisposeCalls));
+    }
+
+    [Fact]
+    public async Task V2716_F2_UserCancelDuringNonCooperativeCapabilityProbe_TransfersPendingTaskAndSkipsDeleteOnHungClient()
+    {
+        string prevDir = CapabilityProbeCleanupStore.DirectoryOverride ?? "";
+        string cleanupDir = Path.Combine(_tempRoot, "cap_cleanup_f2");
+        CapabilityProbeCleanupStore.DirectoryOverride = cleanupDir;
+        CapabilityProbeCleanupStore.ClearAllForTest();
+        try
+        {
+            var conn = new FtpConnectionInfo("v2716-f2.example.com", 21, "u", "p", EncryptionOption.PlainFtp);
+            var hungStorA = new TaskCompletionSource<FtpStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var cli = new HungCapabilityProbeClient(hungStorA: hungStorA.Task);
+            var cache = new DirectOverwriteCapabilityCache(TimeSpan.FromSeconds(30));
+
+            using var userCts = new CancellationTokenSource();
+            Task? quarantinedPending = null;
+            IRemoteStorageClient? quarantinedCli = null;
+
+            var probeTask = FtpTransferEngine.ProbeDirectOverwriteRenameCapabilityOnceAsync(
+                cli, conn, "/site", userCts.Token, connectionGeneration: 1,
+                onClientNeedsQuarantine: (c, p) => { quarantinedCli = c; quarantinedPending = p; },
+                totalProbeBudget: TimeSpan.FromSeconds(6),
+                cacheOverride: cache);
+
+            await Task.Delay(50);
+            userCts.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => probeTask);
+
+            Assert.Same(cli, quarantinedCli);
+            Assert.Same(hungStorA.Task, quarantinedPending);
+            Assert.Equal(1, Volatile.Read(ref cli.UploadCalls));
+            Assert.Equal(0, Volatile.Read(ref cli.DeleteCalls));
+            Assert.NotEmpty(CapabilityProbeCleanupStore.LoadForSite(FtpTransferEngine.BuildSiteKey(conn)));
+
+            hungStorA.TrySetException(new IOException("Late fault after cancel"));
+        }
+        finally
+        {
+            CapabilityProbeCleanupStore.ClearAllForTest();
+            CapabilityProbeCleanupStore.DirectoryOverride = string.IsNullOrEmpty(prevDir) ? null : prevDir;
+        }
+    }
+
+    [Fact]
+    public async Task V2716_F3_UserCancelDuringTempResumePrePublish_PreventsNewRenameAndOldDeleteWhileServerStaysHealthy()
+    {
+        using var jScope = new IsolatedJournalScope(_tempRoot);
+        string srcDir = Path.Combine(_tempRoot, "src_v2716_f3");
+        string srvDir = Path.Combine(_tempRoot, "srv_v2716_f3");
+        Directory.CreateDirectory(srcDir);
+        Directory.CreateDirectory(Path.Combine(srvDir, "site"));
+
+        byte[] newPayload = Encoding.UTF8.GetBytes("NEW_V2_SHOULD_NOT_PUBLISH_AFTER_USER_CANCEL");
+        byte[] oldPayload = Encoding.UTF8.GetBytes("OLD_V1_MUST_SURVIVE_CANCEL");
+        string newSha = Convert.ToHexString(SHA256.HashData(newPayload)).ToLowerInvariant();
+        string locFile = Path.Combine(srcDir, "cancel_target.php");
+        File.WriteAllBytes(locFile, newPayload);
+        File.WriteAllBytes(Path.Combine(srvDir, "site", "._ftpdx_tmpF3.ftpdxtmp"), newPayload);
+        File.WriteAllBytes(Path.Combine(srvDir, "site", "._ftpdx_oldF3.ftpdxold"), oldPayload);
+
+        using var userCts = new CancellationTokenSource();
+        int rntoCount = 0;
+        int deleCount = 0;
+        int canceledDuringTempProbe = 0;
+
+        var (listener, port, loop, srvCts, _) = StartLoopbackFtpServer(
+            srvDir,
+            commandDelayMs: 0,
+            faultInjectHook: (cmd, arg) =>
+            {
+                if (cmd == "RNTO") Interlocked.Increment(ref rntoCount);
+                if (cmd == "DELE") Interlocked.Increment(ref deleCount);
+                if ((cmd == "MLST" || cmd == "SIZE") && arg.Contains("._ftpdx_tmpF3.ftpdxtmp", StringComparison.Ordinal))
+                {
+                    if (Interlocked.Exchange(ref canceledDuringTempProbe, 1) == 0)
+                    {
+                        userCts.Cancel();
+                    }
+                }
+                return null;
+            },
+            allowOverwriteRename: true);
+
+        try
+        {
+            var connInfo = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            await using var engine = new FtpTransferEngine();
+            await engine.ConnectAsync(connInfo, _ => { }, srvCts.Token);
+            await using var cli = new FtpRemoteStorageClient(connInfo);
+            await cli.ConnectAsync(connInfo, null, srvCts.Token);
+
+            string resKey = FtpTransferEngine.BuildResourceKey(connInfo);
+            UploadRecoveryJournal.UpsertStrict(new UploadJournalEntry
+            {
+                Id = "v2716-f3-cancel",
+                ResourceKey = resKey, SiteKey = FtpTransferEngine.BuildSiteKey(connInfo),
+                Host = "127.0.0.1", Port = port, User = "u",
+                RemotePath = "/site/cancel_target.php",
+                TempRemotePath = "/site/._ftpdx_tmpF3.ftpdxtmp",
+                OldRemotePath = "/site/._ftpdx_oldF3.ftpdxold",
+                OriginalSize = oldPayload.Length, ExpectedNewSize = newPayload.Length, ExpectedNewSha256 = newSha,
+                State = UploadJournalState.OldStagedConfirmed,
+                OriginJobId = "job-f3-1"
+            });
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.TryRecoverBlockingEntryForReuploadAsync(
+                cli, connInfo, engine.ActiveSessionId, "/site/cancel_target.php", _ => { }, userCts.Token,
+                localSourcePath: locFile, overwriteApprovedByUser: true,
+                expectedCurrentSourceSha256: newSha, expectedCurrentSourceSize: newPayload.Length,
+                currentJobExecutionId: "job-f3-1"));
+
+            Assert.Equal(1, Volatile.Read(ref canceledDuringTempProbe));
+            Assert.Equal(0, Volatile.Read(ref rntoCount));
+            Assert.Equal(0, Volatile.Read(ref deleCount));
+            Assert.False(File.Exists(Path.Combine(srvDir, "site", "cancel_target.php")));
+            Assert.True(File.Exists(Path.Combine(srvDir, "site", "._ftpdx_tmpF3.ftpdxtmp")));
+            Assert.True(File.Exists(Path.Combine(srvDir, "site", "._ftpdx_oldF3.ftpdxold")));
+            await engine.DisconnectAsync();
+        }
+        finally
+        {
+            srvCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(loop, Task.Delay(300)); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task V2716_F5_NonFtp5ArgProbeViaInterface_DispatchesToSingleRpcOnSftpWebDavAndS3()
+    {
+        // (0) Verify all 3 non-FTP adapters explicitly declare the 5-arg overload (no fallback to 3-RPC default interface method!)
+        Type[] fiveArgTypes = { typeof(string), typeof(bool), typeof(bool), typeof(bool), typeof(CancellationToken) };
+        Assert.NotNull(typeof(SftpRemoteStorageClient).GetMethod(nameof(IRemoteStorageClient.ProbeRemoteFileMetadataAtomicAsync), fiveArgTypes));
+        Assert.NotNull(typeof(WebDavRemoteStorageClient).GetMethod(nameof(IRemoteStorageClient.ProbeRemoteFileMetadataAtomicAsync), fiveArgTypes));
+        Assert.NotNull(typeof(S3RemoteStorageClient).GetMethod(nameof(IRemoteStorageClient.ProbeRemoteFileMetadataAtomicAsync), fiveArgTypes));
+
+        // (1) WebDAV loopback HTTP server counting PROPFIND requests!
+        int davPropfindCount = 0;
+        var davListener = new TcpListener(IPAddress.Loopback, 0);
+        davListener.Start();
+        int davPort = ((IPEndPoint)davListener.LocalEndpoint).Port;
+        using var davCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var davLoop = Task.Run(async () =>
+        {
+            try
+            {
+                while (!davCts.IsCancellationRequested)
+                {
+                    using var tcp = await davListener.AcceptTcpClientAsync(davCts.Token);
+                    using var ns = tcp.GetStream();
+                    using var sr = new StreamReader(ns, Encoding.ASCII, false, 4096, leaveOpen: true);
+                    string? reqLine = await sr.ReadLineAsync(davCts.Token);
+                    if (reqLine == null) continue;
+                    string[] parts = reqLine.Split(' ');
+                    string target = parts.Length > 1 ? parts[1] : "/";
+                    int cl = 0;
+                    while (true)
+                    {
+                        string? h = await sr.ReadLineAsync(davCts.Token);
+                        if (string.IsNullOrEmpty(h)) break;
+                        if (h.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) &&
+                            int.TryParse(h["Content-Length:".Length..].Trim(), out int parsedCl))
+                            cl = parsedCl;
+                    }
+                    if (cl > 0)
+                    {
+                        char[] skip = new char[cl];
+                        int rem = cl;
+                        while (rem > 0) { int r = await sr.ReadAsync(skip, 0, rem); if (r <= 0) break; rem -= r; }
+                    }
+                    if (reqLine.StartsWith("PROPFIND ", StringComparison.OrdinalIgnoreCase))
+                        Interlocked.Increment(ref davPropfindCount);
+
+                    string xml = target.EndsWith("/", StringComparison.Ordinal)
+                        ? $"<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>{target}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+                        : $"<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>{target}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1234</d:getcontentlength><d:getlastmodified>Mon, 28 Dec 2026 04:00:00 GMT</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
+                    byte[] body = Encoding.UTF8.GetBytes(xml);
+                    byte[] hdr = Encoding.ASCII.GetBytes($"HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                    await ns.WriteAsync(hdr, davCts.Token);
+                    await ns.WriteAsync(body, davCts.Token);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        // (2) S3 loopback HTTP server counting HEAD requests!
+        int s3HeadCount = 0;
+        var s3Listener = new TcpListener(IPAddress.Loopback, 0);
+        s3Listener.Start();
+        int s3Port = ((IPEndPoint)s3Listener.LocalEndpoint).Port;
+        using var s3Cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var s3Loop = Task.Run(async () =>
+        {
+            try
+            {
+                while (!s3Cts.IsCancellationRequested)
+                {
+                    using var tcp = await s3Listener.AcceptTcpClientAsync(s3Cts.Token);
+                    using var ns = tcp.GetStream();
+                    using var sr = new StreamReader(ns, Encoding.ASCII, false, 4096, leaveOpen: true);
+                    string? reqLine = await sr.ReadLineAsync(s3Cts.Token);
+                    if (reqLine == null) continue;
+                    bool isGet = reqLine.StartsWith("GET ", StringComparison.OrdinalIgnoreCase);
+                    if (reqLine.StartsWith("HEAD ", StringComparison.OrdinalIgnoreCase))
+                        Interlocked.Increment(ref s3HeadCount);
+                    while (true)
+                    {
+                        string? h = await sr.ReadLineAsync(s3Cts.Token);
+                        if (string.IsNullOrEmpty(h)) break;
+                    }
+                    if (isGet)
+                    {
+                        string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>mybucket</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>";
+                        byte[] body = Encoding.UTF8.GetBytes(xml);
+                        byte[] hdr = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                        await ns.WriteAsync(hdr, s3Cts.Token);
+                        await ns.WriteAsync(body, s3Cts.Token);
+                    }
+                    else
+                    {
+                        byte[] hdr = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 4321\r\nLast-Modified: Mon, 28 Dec 2026 04:00:00 GMT\r\nConnection: close\r\n\r\n");
+                        await ns.WriteAsync(hdr, s3Cts.Token);
+                    }
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var davInfo = new FtpConnectionInfo("127.0.0.1", davPort, "u", "p", EncryptionOption.WebDavHttp, WebDavBasePath: "/dav");
+            await using var davConcrete = new WebDavRemoteStorageClient(davInfo);
+            await davConcrete.ConnectAsync(davInfo, null, davCts.Token);
+            IRemoteStorageClient davIface = davConcrete;
+            Interlocked.Exchange(ref davPropfindCount, 0);
+            var davProbe = await davIface.ProbeRemoteFileMetadataAtomicAsync("/app.js", false, true, allowSharedParentListing: false, davCts.Token);
+            Assert.Equal(RemoteFileExistence.Exists, davProbe.Existence);
+            Assert.Equal(1234L, davProbe.Size);
+            Assert.True(davProbe.FromSingleAtomicCommand);
+            Assert.Equal(1, Volatile.Read(ref davPropfindCount));
+
+            var s3Info = new FtpConnectionInfo("127.0.0.1", s3Port, "AKIA_TEST", "SECRET_TEST", EncryptionOption.AmazonS3, S3Region: "us-east-1", S3Bucket: "mybucket", S3ForcePathStyle: true, S3UseHttp: true);
+            await using var s3Concrete = new S3RemoteStorageClient(s3Info);
+            await s3Concrete.ConnectAsync(s3Info, null, s3Cts.Token);
+            IRemoteStorageClient s3Iface = s3Concrete;
+            Interlocked.Exchange(ref s3HeadCount, 0);
+            var s3Probe = await s3Iface.ProbeRemoteFileMetadataAtomicAsync("/app.js", false, true, allowSharedParentListing: false, s3Cts.Token);
+            Assert.Equal(RemoteFileExistence.Exists, s3Probe.Existence);
+            Assert.Equal(4321L, s3Probe.Size);
+            Assert.True(s3Probe.FromSingleAtomicCommand);
+            Assert.Equal(1, Volatile.Read(ref s3HeadCount));
+        }
+        finally
+        {
+            davCts.Cancel();
+            s3Cts.Cancel();
+            try { davListener.Stop(); } catch { }
+            try { s3Listener.Stop(); } catch { }
+            try { await Task.WhenAny(davLoop, Task.Delay(300)); } catch { }
+            try { await Task.WhenAny(s3Loop, Task.Delay(300)); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task V2716_F7_PersistentCapabilityProbeCleanupTickets_ReclaimAcrossRestart_SkipInFlight_AndHoldDirectoryConflict()
+    {
+        string prevDir = CapabilityProbeCleanupStore.DirectoryOverride ?? "";
+        string cleanupDir = Path.Combine(_tempRoot, "cap_cleanup_f7");
+        CapabilityProbeCleanupStore.DirectoryOverride = cleanupDir;
+        CapabilityProbeCleanupStore.ClearAllForTest();
+
+        string srvDir = Path.Combine(_tempRoot, "srv_v2716_f7");
+        Directory.CreateDirectory(Path.Combine(srvDir, "site"));
+        Directory.CreateDirectory(Path.Combine(srvDir, "site", "._ftpdx_cap_dir_conflict.ftpdxtmp"));
+        File.WriteAllBytes(Path.Combine(srvDir, "site", "._ftpdx_cap_a_reclaim01.ftpdxtmp"), new byte[] { 0x41 });
+        File.WriteAllBytes(Path.Combine(srvDir, "site", "._ftpdx_cap_b_inflight2.ftpdxtmp"), new byte[] { 0x42 });
+        File.WriteAllBytes(Path.Combine(srvDir, "site", "._ftpdx_cap_a_delefail3.ftpdxtmp"), new byte[] { 0x43 });
+
+        bool failDele3 = true;
+        var (listener, port, loop, cts, _) = StartLoopbackFtpServer(
+            srvDir,
+            commandDelayMs: 0,
+            faultInjectHook: (cmd, arg) =>
+            {
+                if (cmd == "DELE" && failDele3 && arg.Contains("._ftpdx_cap_a_delefail3.ftpdxtmp", StringComparison.Ordinal))
+                    return "450 Temporary delete failure";
+                return null;
+            });
+
+        try
+        {
+            var connInfo = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            string siteKey = FtpTransferEngine.BuildSiteKey(connInfo);
+
+            CapabilityProbeCleanupStore.RegisterTicket(siteKey, "/site/._ftpdx_cap_a_reclaim01.ftpdxtmp", "op1");
+            CapabilityProbeCleanupStore.RegisterTicket(siteKey, "/site/._ftpdx_cap_b_inflight2.ftpdxtmp", "op2");
+            CapabilityProbeCleanupStore.RegisterTicket(siteKey, "/site/._ftpdx_cap_a_delefail3.ftpdxtmp", "op3");
+            CapabilityProbeCleanupStore.RegisterTicket(siteKey, "/site/._ftpdx_cap_dir_conflict.ftpdxtmp", "op4");
+            Assert.True(File.Exists(CapabilityProbeCleanupStore.FilePath));
+            Assert.Equal(4, CapabilityProbeCleanupStore.LoadForSite(siteKey).Count);
+
+            await using var cli = new FtpRemoteStorageClient(connInfo);
+            await cli.ConnectAsync(connInfo, null, cts.Token);
+
+            int cleaned1 = await FtpTransferEngine.DrainPendingCapabilityProbeCleanupAsync(
+                cli, connInfo, _ => { }, cts.Token,
+                totalBudget: TimeSpan.FromSeconds(5),
+                isPathInFlight: p => p.Contains("inflight2", StringComparison.Ordinal));
+
+            Assert.Equal(1, cleaned1);
+            Assert.False(File.Exists(Path.Combine(srvDir, "site", "._ftpdx_cap_a_reclaim01.ftpdxtmp")));
+            Assert.True(File.Exists(Path.Combine(srvDir, "site", "._ftpdx_cap_b_inflight2.ftpdxtmp")));
+            Assert.True(File.Exists(Path.Combine(srvDir, "site", "._ftpdx_cap_a_delefail3.ftpdxtmp")));
+            Assert.True(Directory.Exists(Path.Combine(srvDir, "site", "._ftpdx_cap_dir_conflict.ftpdxtmp")));
+
+            var afterPass1 = CapabilityProbeCleanupStore.LoadForSite(siteKey);
+            Assert.Equal(3, afterPass1.Count);
+            Assert.Contains(afterPass1, t => t.RemotePath.Contains("delefail3") && t.AttemptCount == 1);
+            Assert.Contains(afterPass1, t => t.RemotePath.Contains("dir_conflict") && t.HeldDirectoryConflict);
+
+            failDele3 = false;
+            int cleaned2 = await FtpTransferEngine.DrainPendingCapabilityProbeCleanupAsync(
+                cli, connInfo, _ => { }, cts.Token,
+                totalBudget: TimeSpan.FromSeconds(5),
+                isPathInFlight: null,
+                ignoreBackoff: true);
+
+            Assert.Equal(2, cleaned2);
+            Assert.False(File.Exists(Path.Combine(srvDir, "site", "._ftpdx_cap_b_inflight2.ftpdxtmp")));
+            Assert.False(File.Exists(Path.Combine(srvDir, "site", "._ftpdx_cap_a_delefail3.ftpdxtmp")));
+            Assert.True(Directory.Exists(Path.Combine(srvDir, "site", "._ftpdx_cap_dir_conflict.ftpdxtmp")));
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(loop, Task.Delay(300)); } catch { }
+            CapabilityProbeCleanupStore.ClearAllForTest();
+            CapabilityProbeCleanupStore.DirectoryOverride = string.IsNullOrEmpty(prevDir) ? null : prevDir;
+        }
     }
 }

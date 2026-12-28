@@ -1,3 +1,24 @@
+## [2.7.16] - 2026-12-28
+
+### v2.7.15 徹底レビュー全 7 件（F1 P1×1・F2〜F7 P2×6）修正＆結合テスト拡充
+- **F1 (P1) 期限切れ fresh 照会の遅延採用による後続ジョブ接続破棄を防止 (`TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - `WorkerClientSlot<TClient>` にロック同期済みの所有世代 (`LeaseVersion` / `AdvanceLeaseVersion()`) と原子的条件付置換 `TryReplaceIfCurrentAndVersionAsync(expectedCurrent, expectedLeaseVersion, newClient, isStillAuthorized)` を実装。
+  - `UploadFileAtomicSafeAsync`・`EnsureMainStillAbsentBeforeFinalSwapAsync`・`ExecuteJobsAsync` 間で fresh 照会ごとの採用チケットを管理し、タイムアウト・取消・試行終了・別ジョブ移行時に即時失効＋`_freshSwapProbeGate` 解放を実施。遅延完了した旧 fresh 接続は採用されず自身の所有者により 1 回のみ破棄される。
+- **F2 (P2) ユーザー取消時にも未完了通信の所有移管・即時隔離を保証 (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - `BoundedStageTimeoutExecutor.ExecuteAsync` に `onAbandonedPendingTask` コールバックを追加し、`userCt` 取消時でも操作が非協調のまま未完了であれば、未観測例外保護と `onAbandonedPendingTask(opTask)` を `ThrowIfCancellationRequested()` より先に実行。能力プローブおよび全確認・清掃経路で未完了通信が残る client への後続 `DeleteFileAsync` 呼出を遮断。
+- **F3 (P2) TEMP 再開の公開前確認へ利用者取消 (`userCt`) を連結＆Rename 直前停止確認 (`FtpTransferEngine.cs`)**:
+  - `TryRecoverBlockingEntryForReuploadAsync` に `prePublishCts = CreateLinkedTokenSource(userCt, reuploadBudgetCts.Token)` を導入し、TEMP 存在・サイズ確認、事前 PC バックアップ再取得、Rename 直前 MAIN 確認のすべてを停止要求へ連結。新規 `RenameAsync` 発行直前にも `userCt.ThrowIfCancellationRequested()` を強制し、発行済みの Rename 後確認のみ上限付き `reuploadBudgetCts` で安全完了させる設計へ整理。
+- **F4 (P2) 再バックアップ後の `afterProbe` ＆ダウンロード最終スキップ確認へ `allowSharedParentListing: false` を適用 (`FtpTransferEngine.cs`)**:
+  - `VerifyOrRebackupBeforeOverwriteAsync` の `afterProbe` およびダウンロード最終スキップの `liveProbe` で共有親一覧キャッシュを使わない最新照会を明示。
+- **F5 (P2) SFTP / WebDAV / S3 の 5 引数 `ProbeRemoteFileMetadataAtomicAsync` を単一往復プローブへ直接実装 (`RemoteStorageClients.cs`)**:
+  - `SftpRemoteStorageClient`・`WebDavRemoteStorageClient`・`S3RemoteStorageClient` へ 5 引数オーバーロードを追加し、`IRemoteStorageClient` 経由呼出時の 3 往復退行を解消（SFTP `LSTAT` 1 回・WebDAV `PROPFIND` 1 回・S3 `HEAD` 1 回・`FromSingleAtomicCommand = true` を回復）。
+- **F6 (P2) ワーカー再配分 (`AbortedByLimitForRequeue`) 時のアップロード送信済みクレジット保持 (`FtpTransferEngine.cs`)**:
+  - アップロード (`job.IsUpload`) ではワーカー再配分時に `jobReportedStreamBytes[jobIndex]` を消去せず保持し、次ワーカーの verify-only 完了 (`PublishedAndVerified`) で二重計測・架空再送量が発生しないよう修正（実 STOR 開始直前にのみ再送振替）。
+- **F7 (P2) 能力プローブ残置一時ファイルの永続回収チケット化＆本番リクレイマー接続 (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - `CapabilityProbeCleanupStore`（`capability_probe_cleanup_tickets.json`・上限 256 件・原子置換保存・再試行バックオフ・`DirectoryConflict` 保護）を実装し、作成開始前に登録・同期削除成功時に解除。
+  - 健全接続から上限付きで安全回収する `DrainPendingCapabilityProbeCleanupAsync`（`_inFlightPathGuard.IsPathQuarantined` 連携）を `ConnectAsync` 本番経路へ接続。
+- **CI・テスト拡充（Core 985 → 990 件、Windows 47 件維持、Windows TRX アーティファクト保存追加）**。
+
 ## [2.7.15] - 2026-12-28
 
 ### `V2712_R3` テスト Case (3b) の正規バックアップスナップショット準備修正（Core 985 件全合格対応・本番エンジン非変更）
