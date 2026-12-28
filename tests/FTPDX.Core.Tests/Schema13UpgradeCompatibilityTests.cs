@@ -53,14 +53,19 @@ public sealed class Schema13UpgradeCompatibilityTests
         }
     }
 
-    private static LegacySchema13Entry277 LegacyEntry(string id = "legacy-277-1", string remotePath = "/site/index.php", string resource = Resource) => new()
+    private static LegacySchema13Entry277 LegacyEntry(
+        string id = "legacy-277-1",
+        string remotePath = "/site/index.php",
+        string host = "journal.test",
+        int port = 21,
+        string user = "user") => new()
     {
         Id = id,
-        ResourceKey = resource,
-        SiteKey = $"{resource}|0",
-        Host = "journal.test",
-        Port = 21,
-        User = "user",
+        ResourceKey = $"{host}|{port}|{user}",
+        SiteKey = $"{host}|{port}|{user}|0",
+        Host = host,
+        Port = port,
+        User = user,
         RemotePath = remotePath,
         TempRemotePath = $"{remotePath}.legacy.ftpdxtmp",
         ExpectedNewSize = 123,
@@ -320,7 +325,7 @@ public sealed class Schema13UpgradeCompatibilityTests
             // (2) Repair journal with a valid legacy v2.7.7 Schema 13 journal (containing an UNRELATED entry) ->
             //     Next UploadPathsAsync auto-migrates to Schema 14 and uploads ALL 20 files with exact server content!
             string otherRes = "other-host.example|21|other";
-            WriteSchema13(new List<LegacySchema13Entry277> { LegacyEntry("unrelated-legacy", "/other/keep.php", otherRes) });
+            WriteSchema13(new List<LegacySchema13Entry277> { LegacyEntry("unrelated-legacy", "/other/keep.php", host: "other-host.example", port: 21, user: "other") });
 
             var resumed = await engine.UploadPathsAsync(
                 targets, "/site", maxConcurrency: 4,

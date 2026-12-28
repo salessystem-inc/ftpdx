@@ -1,3 +1,10 @@
+## [2.7.22] - 2026-12-28
+
+### `Schema13UpgradeCompatibilityTests.cs` テストフィクスチャの `Host`/`User` 一致修正（Core 1,005 件全合格対応・本番コード非変更）
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `LegacyEntry` ヘルパーが `other-host.example|21|other` 指定時にも `Host = "journal.test"` / `User = "user"` を固定設定していたため、`ResolveEntryResourceKey` の正規化結果と照合先 `otherRes` が食い違っていたフィクスチャ不備を修正（`host` / `port` / `user` を一致生成）。
+- 本番コード（`src/`・`MainForm.cs`）・Schema 14・保全マニフェスト Schema 3 は v2.7.21 から非変更。
+
 ## [2.7.21] - 2026-12-28
 
 ### `Schema13UpgradeCompatibilityTests.cs` ビルドエラー修正（CS7036 ×2 解消・3 OS I/O テスト整合）

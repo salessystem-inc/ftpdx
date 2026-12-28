@@ -1,3 +1,10 @@
+## [2.7.22] - 2026-12-28
+
+### Fix `Host`/`User` Consistency in `Schema13UpgradeCompatibilityTests.cs` Fixture (1,005 Core Tests Full Pass, Production Code Unchanged)
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - Updated `LegacyEntry` helper to accept `host`, `port`, and `user` so `Host`/`Port`/`User` match `ResourceKey` (`other-host.example|21|other`) when resolved by `UploadRecoveryJournal.ResolveEntryResourceKey`.
+- Production code (`src/`, `MainForm.cs`), Journal Schema 14, and Manifest Schema 3 remain unchanged from v2.7.21.
+
 ## [2.7.21] - 2026-12-28
 
 ### Fix Test Build Errors (CS7036 ×2) & Cross-Platform I/O Test in `Schema13UpgradeCompatibilityTests.cs`
