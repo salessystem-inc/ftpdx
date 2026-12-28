@@ -1,3 +1,13 @@
+## [2.7.14] - 2026-12-28
+
+### Fix 3 Test Build Errors (CS1739 / CS1061 ×2) in `AutoRecovery3Tests.cs`
+- **`src/FTPDX.Core/TransferPerformanceMonitor.cs`**:
+  - Exposed `internal long MeasuredThroughputBytes => Interlocked.Read(ref _measuredThroughputBytes);` for direct verification in unit tests.
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Fixed parameter name `alreadyReportedBytes:` -> `alreadyStreamedBytes:` in `RecordFileCompleted` (resolving CS1739).
+  - Updated assertions from `rep.DetailedDiagnostics!.RetriedBytes` / `MeasuredThroughputBytes` to `rep.RetriedBytes`, `mon.MeasuredThroughputBytes`, and `rep.DetailedDiagnostics!.LogicalTransferredBytes` (resolving CS1061 ×2).
+- All v2.7.12–v2.7.13 R1–R7 fixes (985 Core tests, 47 Windows tests, TRX artifact upload, Journal Schema 13, Manifest Schema 3) remain intact.
+
 ## [2.7.13] - 2026-12-28
 
 ### Fix 2 Build Errors (CS0019) & 2 Nullable Warnings (CS8602) in `FtpTransferEngine.cs`

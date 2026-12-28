@@ -1239,6 +1239,7 @@ public sealed class TransferPerformanceMonitor
 
     public TimeSpan Elapsed => _elapsedProvider();
     public long TransferredBytes => Interlocked.Read(ref _transferredBytes);
+    internal long MeasuredThroughputBytes => Interlocked.Read(ref _measuredThroughputBytes);
     public long RetriedBytes => Interlocked.Read(ref _retriedBytes);
     public long DiscardedBytes => Interlocked.Read(ref _discardedBytes);
     public int CompletedFiles => Volatile.Read(ref _completedFiles);

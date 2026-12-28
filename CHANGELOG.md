@@ -1,3 +1,13 @@
+## [2.7.14] - 2026-12-28
+
+### `AutoRecovery3Tests.cs` ビルドエラー 3 件（CS1739 / CS1061 ×2）解消
+- **`src/FTPDX.Core/TransferPerformanceMonitor.cs`**:
+  - テストから実測スループット累積バイトを直接検証できるよう `internal long MeasuredThroughputBytes => Interlocked.Read(ref _measuredThroughputBytes);` を公開。
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V2712_R6_R7_SingleCountedVerifyOnlyCompletion_AndSingleDisposeQuarantineOnDisposedAccounting`（L6977〜6981）の引数名 `alreadyReportedBytes:` を `alreadyStreamedBytes:` へ修正（CS1739 解消）。
+  - `rep.DetailedDiagnostics!.RetriedBytes` / `MeasuredThroughputBytes` を実定義の `rep.RetriedBytes`・`mon.MeasuredThroughputBytes`・`rep.DetailedDiagnostics!.LogicalTransferredBytes` へ修正（CS1061 ×2 解消）。
+- v2.7.12〜v2.7.13 の R1〜R7 全修正（Core 985 件・Windows 47 件・TRX アーティファクト保存・Schema 13・保全マニフェスト Schema 3）はすべて維持。
+
 ## [2.7.13] - 2026-12-28
 
 ### `FtpTransferEngine.cs` ビルドエラー 2 件（CS0019）＆ Null 警告 2 件（CS8602）解消
