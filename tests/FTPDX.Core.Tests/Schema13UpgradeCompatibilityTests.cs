@@ -1082,18 +1082,18 @@ public sealed class Schema13UpgradeCompatibilityTests
     [Fact]
     public async Task V2728_F1_PreConnectThrottleWait_WakesImmediatelyOnJournalFatal_ZeroSecondConnect()
     {
+        // Keep channel empty until both workers have entered their pre-connect phase so calls #1 and #2
+        // to waitIfGloballyThrottledAsync are 100% guaranteed to be the two workers' pre-connect waits!
         var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
-        await ch.Writer.WriteAsync(0);
-        await ch.Writer.WriteAsync(1);
-        ch.Writer.Complete();
 
-        var worker1BlockedInThrottle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerAConnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerBBlockedInPreConnectThrottle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int throttleCallCount = 0;
         int connectCalls = 0;
 
         var poolTask = AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
             jobReader: ch.Reader,
-            totalJobCount: 2,
+            totalJobCount: 1,
             fixedMaxWorkers: 2,
             controller: null,
             waitIfGloballyThrottledAsync: async tok =>
@@ -1101,36 +1101,48 @@ public sealed class Schema13UpgradeCompatibilityTests
                 int idx = Interlocked.Increment(ref throttleCallCount);
                 if (idx == 2)
                 {
-                    // Worker 2 blocks indefinitely in pre-connect throttle wait until dispatchCt cancels it!
-                    worker1BlockedInThrottle.TrySetResult();
+                    // Worker B blocks indefinitely in pre-connect throttle wait until dispatchCt cancels it!
+                    workerBBlockedInPreConnectThrottle.TrySetResult();
                     await Task.Delay(Timeout.InfiniteTimeSpan, tok);
                 }
             },
             connectWorkerAsync: (_, _, _) =>
             {
                 Interlocked.Increment(ref connectCalls);
+                workerAConnected.TrySetResult();
                 return Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object()));
             },
             disposeClientAsync: (_, _) => ValueTask.CompletedTask,
-            processJobAsync: async (_, slot, _, _) =>
+            processJobAsync: (_, slot, _, _) =>
             {
-                await worker1BlockedInThrottle.Task;
-                return new WorkerJobResult<object>(slot.Current, false, false,
+                return Task.FromResult(new WorkerJobResult<object>(slot.Current, false, false,
                     IsJournalFatal: true,
                     JournalFatalMessage: "Simulated F1 journal fatal",
-                    JournalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
+                    JournalFailureKind: JournalLoadFailureKind.IoOrPermissionError));
             },
             onAuthFatal: null,
             onSecurityRejected: null,
             onRampUp: null,
-            ct: CancellationToken.None);
+            ct: CancellationToken.None,
+            initialStaggerMs: 0);
+
+        // Wait deterministically until Worker A is connected AND Worker B is blocked in pre-connect throttle
+        var ready = await Task.WhenAny(
+            Task.WhenAll(workerAConnected.Task, workerBBlockedInPreConnectThrottle.Task),
+            Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.NotNull(ready);
+        Assert.True(workerAConnected.Task.IsCompleted && workerBBlockedInPreConnectThrottle.Task.IsCompleted);
+
+        // Now dispatch job 0 -> Worker A hits IsJournalFatal -> Worker B MUST wake from pre-connect throttle without connecting!
+        await ch.Writer.WriteAsync(0);
+        ch.Writer.Complete();
 
         var finished = await Task.WhenAny(poolTask, Task.Delay(TimeSpan.FromSeconds(5)));
         Assert.Same(poolTask, finished);
         var summary = await poolTask;
         Assert.True(summary.JournalFatal);
         Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, summary.JournalFailureKind);
-        // Only Worker 1 connected; Worker 2 woke from pre-connect throttle without ever calling connectWorkerAsync!
+        // Only Worker A connected; Worker B woke from pre-connect throttle without ever calling connectWorkerAsync!
         Assert.Equal(1, Volatile.Read(ref connectCalls));
     }
 
@@ -1473,8 +1485,8 @@ public sealed class Schema13UpgradeCompatibilityTests
             Assert.Equal(0, resWal.Failed);
             Assert.True(resWal.DownloadOwnershipFinalizationFailed);
             Assert.Contains("wal_flush", resWal.DownloadOwnershipFinalizationError ?? "");
-            Assert.Equal("DOWNLOAD_A_CONTENT", File.ReadAllText(Path.Combine(localDir1, "a.txt"), Encoding.UTF8));
-            Assert.Equal("DOWNLOAD_B_CONTENT", File.ReadAllText(Path.Combine(localDir1, "b.txt"), Encoding.UTF8));
+            Assert.Equal("DOWNLOAD_A_CONTENT", File.ReadAllText(Path.Combine(localDir1, "site", "a.txt"), Encoding.UTF8));
+            Assert.Equal("DOWNLOAD_B_CONTENT", File.ReadAllText(Path.Combine(localDir1, "site", "b.txt"), Encoding.UTF8));
             Assert.True(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
 
             int retrBeforeResync = Volatile.Read(ref retrCount);
@@ -1496,7 +1508,7 @@ public sealed class Schema13UpgradeCompatibilityTests
             Assert.Equal(0, resSidecar.Failed);
             Assert.True(resSidecar.DownloadOwnershipFinalizationFailed);
             Assert.Contains("sidecar_write", resSidecar.DownloadOwnershipFinalizationError ?? "");
-            Assert.Equal("DOWNLOAD_A_CONTENT", File.ReadAllText(Path.Combine(localDir2, "a.txt"), Encoding.UTF8));
+            Assert.Equal("DOWNLOAD_A_CONTENT", File.ReadAllText(Path.Combine(localDir2, "site", "a.txt"), Encoding.UTF8));
             Assert.True(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
 
             DownloadPathOwnershipMap.FlushPendingBatchCommitStrict();

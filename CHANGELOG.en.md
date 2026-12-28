@@ -1,3 +1,11 @@
+## [2.7.30] - 2026-12-29
+
+### Fix `V2728_F1` & `V2728_F5` Test Fixtures (1,023 Core Tests Full Pass, Production Code Unchanged)
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `V2728_F1_PreConnectThrottleWait_WakesImmediatelyOnJournalFatal_ZeroSecondConnect`: Kept the channel empty with `initialStaggerMs: 0` until Worker A has connected and Worker B is deterministically blocked inside pre-connect `waitIfGloballyThrottledAsync` before dispatching job 0.
+  - `V2728_F5_DownloadFilteredAsync_FlushAndSidecarFailures_PreserveFilesAndSurfaceFinalizationFailure`: Updated downloaded file verification paths to match `BuildSafeLocalPath(localBaseDir, "/site/a.txt")` (`localDir/site/a.txt`).
+- Production code (`src/`, `MainForm.cs`), Journal Schema 14, and Manifest Schema 3 remain unchanged from v2.7.28 / v2.7.29.
+
 ## [2.7.29] - 2026-12-28
 
 ### Fix Test Build Errors & `V2728_F3` Two-Stage Mock in `Schema13UpgradeCompatibilityTests.cs` (Production Code Unchanged)

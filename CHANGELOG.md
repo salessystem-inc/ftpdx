@@ -1,3 +1,11 @@
+## [2.7.30] - 2026-12-29
+
+### `V2728_F1` / `V2728_F5` テストフィクスチャ修正（Core 1,023 件全合格対応・本番コード非変更）
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `V2728_F1_PreConnectThrottleWait_WakesImmediatelyOnJournalFatal_ZeroSecondConnect`: 既定の `initialStaggerMs` により Worker 0 のジョブループ内スロットル呼出が 2 回目として先にカウントされていた競合を解消。`initialStaggerMs: 0` とし、Worker A の接続完了と Worker B の接続前スロットル待機到達の両方が確定してからジョブを投入する決定論的同期へ修正。
+  - `V2728_F5_DownloadFilteredAsync_FlushAndSidecarFailures_PreserveFilesAndSurfaceFinalizationFailure`: `DownloadFilteredAsync` の保存先パス仕様（`BuildSafeLocalPath(localBaseDir, "/site/a.txt")` → `localDir/site/a.txt`）に合わせてファイル内容照合パスを修正。
+- 本番コード（`src/`・`MainForm.cs`）・Schema 14・保全マニフェスト Schema 3 は v2.7.28 / v2.7.29 から非変更。
+
 ## [2.7.29] - 2026-12-28
 
 ### `Schema13UpgradeCompatibilityTests.cs` ビルドエラー解消＆ `V2728_F3` 二段階ステージングモック整合（本番コード非変更）
