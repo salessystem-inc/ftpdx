@@ -1,3 +1,12 @@
+## [2.7.9] - 2026-12-28
+
+### Fix `FTPDX.Core` Build Errors (Resolve CS0029 / CS1662 / CS8130 / CS4010 / CS0149 Across All 3 OSes)
+- **`src/FTPDX.Core/AutoCommand2Engine.cs` / `src/FTPDX.Core/RemoteStorageClients.cs`**:
+  - Added dedicated `ExistenceListingCoalescer` (`SingleFlightCoalescer<string, (FtpListItem[] Items, bool HasDotVisibility)>`) synchronized with all invalidation paths, properly deconstructed `(listed, wasCoalesced, isStillFresh)` from `ExecuteAsync`, and explicitly typed nullable tuple returns in `FtpRemoteStorageClient.CheckFileExistsThreeStateAsync` (resolving CS0029, CS1662, CS8130, CS4010).
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Replaced both immediately-invoked `await (async () => { ... })()` blocks in `EnsureTempReadyBeforeSwapAsync` with clean `if / else` blocks (resolving CS0149).
+- All 8 v2.7.8 fixes (P1×3, P2×5, 979 Core tests, 46 Windows tests, Journal Schema 13, Manifest Schema 3) remain intact.
+
 ## [2.7.8] - 2026-12-28
 
 ### Resolve All 8 Issues From v2.7.7 Deep Review (P1×3, P2×5) & Add End-to-End Integration Tests

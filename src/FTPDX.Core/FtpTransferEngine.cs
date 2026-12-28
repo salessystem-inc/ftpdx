@@ -26179,23 +26179,33 @@ public class FtpTransferEngine : IAsyncDisposable
                 ops.OnStageChanged?.Invoke(TransferStageKind.SizeVerify);
                 if (ops.VerifyTempKindAndSizeAtomicAsync != null)
                 {
-                    (RemoteFileExistence tempKind, long liveTempSz) = await (async () =>
+                    RemoteFileExistence tempKind;
+                    long liveTempSz;
+                    if (!ops.SizeVerifyStageTimeout.HasValue)
                     {
-                        if (!ops.SizeVerifyStageTimeout.HasValue)
-                            return await ops.VerifyTempKindAndSizeAtomicAsync(remoteDir, tempRemote, ct);
+                        (tempKind, liveTempSz) = await ops.VerifyTempKindAndSizeAtomicAsync(remoteDir, tempRemote, ct);
+                    }
+                    else
+                    {
                         var tvExec = await BoundedStageTimeoutExecutor.ExecuteAsync(
                             tok => ops.VerifyTempKindAndSizeAtomicAsync(remoteDir, tempRemote, tok),
                             ops.SizeVerifyStageTimeout,
                             ct);
-                        if (tvExec.Completed) return tvExec.Value;
-                        if (tvExec.TimedOutNonCooperatively)
+                        if (tvExec.Completed)
                         {
-                            ops.OnActiveClientNeedsQuarantine?.Invoke(tvExec.PendingTask);
-                            ops.OnAbandonedPathOperation?.Invoke(canonicalTempRemote, tvExec.PendingTask);
+                            (tempKind, liveTempSz) = tvExec.Value;
                         }
-                        if (tvExec.Exception != null) throw tvExec.Exception;
-                        return (RemoteFileExistence.Unknown, -1L);
-                    })();
+                        else
+                        {
+                            if (tvExec.TimedOutNonCooperatively)
+                            {
+                                ops.OnActiveClientNeedsQuarantine?.Invoke(tvExec.PendingTask);
+                                ops.OnAbandonedPathOperation?.Invoke(canonicalTempRemote, tvExec.PendingTask);
+                            }
+                            if (tvExec.Exception != null) throw tvExec.Exception;
+                            (tempKind, liveTempSz) = (RemoteFileExistence.Unknown, -1L);
+                        }
+                    }
                     if (tempKind != RemoteFileExistence.Exists)
                     {
                         string msg = $"{phaseLabel}直前の一時ファイルが通常ファイルではないため切替を中止しました (状態={tempKind}): {tempRemote}";
@@ -26242,23 +26252,32 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 if (expectedLocalSize >= 0)
                 {
-                    long liveTempSz = await (async () =>
+                    long liveTempSz;
+                    if (!ops.SizeVerifyStageTimeout.HasValue)
                     {
-                        if (!ops.SizeVerifyStageTimeout.HasValue)
-                            return await ops.VerifyUploadedTempSizeAsync(remoteDir, tempRemote, ct);
+                        liveTempSz = await ops.VerifyUploadedTempSizeAsync(remoteDir, tempRemote, ct);
+                    }
+                    else
+                    {
                         var tvExec = await BoundedStageTimeoutExecutor.ExecuteAsync(
                             tok => ops.VerifyUploadedTempSizeAsync(remoteDir, tempRemote, tok),
                             ops.SizeVerifyStageTimeout,
                             ct);
-                        if (tvExec.Completed) return tvExec.Value;
-                        if (tvExec.TimedOutNonCooperatively)
+                        if (tvExec.Completed)
                         {
-                            ops.OnActiveClientNeedsQuarantine?.Invoke(tvExec.PendingTask);
-                            ops.OnAbandonedPathOperation?.Invoke(canonicalTempRemote, tvExec.PendingTask);
+                            liveTempSz = tvExec.Value;
                         }
-                        if (tvExec.Exception != null) throw tvExec.Exception;
-                        return -1L;
-                    })();
+                        else
+                        {
+                            if (tvExec.TimedOutNonCooperatively)
+                            {
+                                ops.OnActiveClientNeedsQuarantine?.Invoke(tvExec.PendingTask);
+                                ops.OnAbandonedPathOperation?.Invoke(canonicalTempRemote, tvExec.PendingTask);
+                            }
+                            if (tvExec.Exception != null) throw tvExec.Exception;
+                            liveTempSz = -1L;
+                        }
+                    }
                     if (liveTempSz != expectedLocalSize)
                     {
                         string msg = $"{phaseLabel}直前の一時ファイルサイズ不一致または確認不能のため切替を中止しました (期待={expectedLocalSize} / 実測={liveTempSz}): {tempRemote}";

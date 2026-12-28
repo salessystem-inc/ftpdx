@@ -1519,6 +1519,7 @@ public sealed class AutoCommand2SessionContext
     public BoundedSmartMetadataCache MetadataCache { get; }
     public SiteCapabilityRegistry Capabilities { get; }
     public SingleFlightCoalescer<string, FtpListItem[]> ListingCoalescer { get; } = new(StringComparer.Ordinal);
+    internal SingleFlightCoalescer<string, (FtpListItem[] Items, bool HasDotVisibility)> ExistenceListingCoalescer { get; } = new(StringComparer.Ordinal);
     public SingleFlightCoalescer<string, bool> DirectoryEnsureCoalescer { get; } = new(StringComparer.Ordinal);
     public SingleFlightCoalescer<string, RemoteFileMetadataProbe> MetadataProbeCoalescer { get; } = new(StringComparer.Ordinal);
     public AdaptiveCommandDecision Decision { get; private set; }
@@ -1642,6 +1643,9 @@ public sealed class AutoCommand2SessionContext
                 MetadataCache.InvalidateScopeGeneration(
                     FtpTransferEngine.BuildSiteKey(ConnectionInfo), newGeneration - 1);
                 ListingCoalescer.ClearAll();
+        ExistenceListingCoalescer.ClearAll();
+            ExistenceListingCoalescer.ClearAll();
+                ExistenceListingCoalescer.ClearAll();
                 DirectoryEnsureCoalescer.ClearAll();
                 MetadataProbeCoalescer.ClearAll();
                 return;
@@ -1704,6 +1708,8 @@ public sealed class AutoCommand2SessionContext
             MetadataCache.InvalidateSubtree(Scope, norm);
             MetadataCache.InvalidateDirectory(Scope, parent);
             ListingCoalescer.ClearAll();
+        ExistenceListingCoalescer.ClearAll();
+            ExistenceListingCoalescer.ClearAll();
             DirectoryEnsureCoalescer.ClearAll();
             MetadataProbeCoalescer.ClearAll();
             return;
@@ -1711,6 +1717,8 @@ public sealed class AutoCommand2SessionContext
         MetadataCache.InvalidatePath(Scope, norm);
         ListingCoalescer.InvalidateKey(norm);
         ListingCoalescer.InvalidateKey(parent);
+        ExistenceListingCoalescer.InvalidateKey(norm);
+        ExistenceListingCoalescer.InvalidateKey(parent);
         DirectoryEnsureCoalescer.InvalidateKey(norm);
         DirectoryEnsureCoalescer.InvalidateKey(parent);
         MetadataProbeCoalescer.InvalidateKey(norm);
@@ -1724,12 +1732,15 @@ public sealed class AutoCommand2SessionContext
         {
             MetadataCache.InvalidateSubtree(Scope, norm);
             ListingCoalescer.ClearAll();
+        ExistenceListingCoalescer.ClearAll();
+            ExistenceListingCoalescer.ClearAll();
             DirectoryEnsureCoalescer.ClearAll();
             MetadataProbeCoalescer.ClearAll();
             return;
         }
         MetadataCache.InvalidateDirectory(Scope, norm);
         ListingCoalescer.InvalidateKey(norm);
+        ExistenceListingCoalescer.InvalidateKey(norm);
         DirectoryEnsureCoalescer.InvalidateKey(norm);
     }
 
@@ -1737,6 +1748,7 @@ public sealed class AutoCommand2SessionContext
     {
         MetadataCache.InvalidateSite(FtpTransferEngine.BuildSiteKey(ConnectionInfo));
         ListingCoalescer.ClearAll();
+        ExistenceListingCoalescer.ClearAll();
         DirectoryEnsureCoalescer.ClearAll();
         MetadataProbeCoalescer.ClearAll();
     }

@@ -1,3 +1,12 @@
+## [2.7.9] - 2026-12-28
+
+### `FTPDX.Core` ビルドエラー修正（CS0029 / CS1662 / CS8130 / CS4010 / CS0149 解消・全 3 OS ビルド対応）
+- **`src/FTPDX.Core/AutoCommand2Engine.cs` / `src/FTPDX.Core/RemoteStorageClients.cs`**:
+  - `SingleFlightCoalescer` が `(TValue Value, bool WasCoalesced, bool IsStillFresh)` の 3 要素タプルを返す仕様に合わせ、存在確認の共有親ディレクトリ一覧専用の `ExistenceListingCoalescer`（`SingleFlightCoalescer<string, (FtpListItem[] Items, bool HasDotVisibility)>`）を追加して全無効化箇所と同期。`FtpRemoteStorageClient.CheckFileExistsThreeStateAsync` のラムダ戻り値型も明示化（CS0029 / CS1662 / CS8130 / CS4010 解消）。
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - `EnsureTempReadyBeforeSwapAsync` 内の即時実行ラムダ `await (async () => { ... })()` 2 箇所を標準的な `if / else` ブロックへ書き換え（CS0149 解消）。
+- v2.7.8 の全 8 件修正（P1×3・P2×5・Core 979 件・Windows 46 件・Schema 13・保全マニフェスト Schema 3）はすべて維持。
+
 ## [2.7.8] - 2026-12-28
 
 ### v2.7.7 徹底レビュー全 8 件（P1×3・P2×5）の完全修正および実エンジン結合試験追加

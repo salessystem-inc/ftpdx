@@ -3186,22 +3186,30 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                             Size = m.Size,
                             Modified = m.ModifiedUtc
                         }).ToArray();
-                        return (cachedItems, snap.HasDotVisibility);
+                        return ((FtpListItem[] Items, bool HasDotVisibility)?)(cachedItems, snap.HasDotVisibility);
                     }
 
                     bool supportsMlstLocal = false;
                     try { supportsMlstLocal = InnerClient.HasFeature(FtpCapability.MLST); } catch { }
                     var preTok = ac2.MetadataCache.CaptureStoreToken(ac2.Scope, normParent);
-                    var (items, usedPlainList) = await ac2.ListingCoalescer.ExecuteAsync(
+                    var (listed, wasCoalesced, isStillFresh) = await ac2.ExistenceListingCoalescer.ExecuteAsync(
                         normParent,
-                        listTok => FtpTransferEngine.GetFtpListingForExistenceCheckAsync(InnerClient, normParent, supportsMlstLocal, listTok),
+                        async listTok =>
+                        {
+                            var (rawItems, usedPlainList) = await FtpTransferEngine.GetFtpListingForExistenceCheckAsync(
+                                InnerClient, normParent, supportsMlstLocal, listTok).ConfigureAwait(false);
+                            return (rawItems, supportsMlstLocal && !usedPlainList);
+                        },
                         tok).ConfigureAwait(false);
-                    bool hasDotVis = supportsMlstLocal && !usedPlainList;
-                    ac2.MetadataCache.TryStoreDirectoryListingWithOutcome(
-                        ac2.Scope, normParent, items, hasDotVis,
-                        fromStructuredListing: hasDotVis, wasCreatedByBatch: false, directoryExists: true,
-                        expectedToken: preTok);
-                    return (items, hasDotVis);
+                    if (wasCoalesced) ac2.RecordCoalescedQuery();
+                    if (isStillFresh)
+                    {
+                        ac2.MetadataCache.TryStoreDirectoryListingWithOutcome(
+                            ac2.Scope, normParent, listed.Items, listed.HasDotVisibility,
+                            fromStructuredListing: listed.HasDotVisibility, wasCreatedByBatch: false, directoryExists: true,
+                            expectedToken: preTok);
+                    }
+                    return ((FtpListItem[] Items, bool HasDotVisibility)?)(listed.Items, listed.HasDotVisibility);
                 };
             }
 
