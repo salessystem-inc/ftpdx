@@ -1,3 +1,11 @@
+## [2.7.17] - 2026-12-28
+
+### Fix 2 Build Errors (CS0103 / CS0120) in `FtpTransferEngine.cs`
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Replaced `_client` with `_browseClient` (guarded by `_browseLock` only when pending cleanup tickets exist) in `ConnectAsync` capability-probe cleanup draining (resolving CS0103).
+  - Changed `_inFlightPathGuard` to `private static readonly InFlightPathOperationGuard` (matching `_directOverwriteCapabilityCache`) for access from `DrainPendingCapabilityProbeCleanupAsync` and `ProbeDirectOverwriteRenameCapabilityOnceAsync` (resolving CS0120).
+- All v2.7.16 F1–F7 fixes (990 Core tests, 47 Windows tests, Windows TRX artifact upload, Journal Schema 13, Manifest Schema 3) remain intact.
+
 ## [2.7.16] - 2026-12-28
 
 ### Resolve All 7 Issues From v2.7.15 Deep Review (F1 P1×1, F2–F7 P2×6) & Expand Integration Tests

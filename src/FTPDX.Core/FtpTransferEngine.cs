@@ -5572,7 +5572,7 @@ public class FtpTransferEngine : IAsyncDisposable
     // v2.7.5 (P2-04 / P1-05): サーバー単位の直接置換リネーム能力キャッシュ (Unknown / ConfirmedSupported / ConfirmedUnsupported)
     // および非協調タイムアウト隔離中のパス排他ガード・プローブ単発遅延分離用マップ
     private static readonly DirectOverwriteCapabilityCache _directOverwriteCapabilityCache = new();
-    private readonly InFlightPathOperationGuard _inFlightPathGuard = new();
+    private static readonly InFlightPathOperationGuard _inFlightPathGuard = new();
     private static readonly ConcurrentDictionary<string, int> _consecutiveProbeTimeoutsBySite = new(StringComparer.Ordinal);
     private long _connectionGeneration;
     internal long ActiveConnectionGeneration => Volatile.Read(ref _connectionGeneration);
@@ -7765,13 +7765,21 @@ public class FtpTransferEngine : IAsyncDisposable
                 deferLowPriorityWhenLarge: isLargeBacklog);
             LastAutoRecoveryDiagnostics = connectRecSummary.Diagnostics;
             if (!connectRecSummary.FatalAuthFailed && !connectRecSummary.FatalSecurityRejected &&
-                _client != null && _client.IsConnected)
+                CapabilityProbeCleanupStore.LoadForSite(BuildSiteKey(info)).Count > 0)
             {
+                await _browseLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    await DrainPendingCapabilityProbeCleanupAsync(_client, info, log, ct, totalBudget: TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+                    if (_browseClient != null && _browseClient.IsConnected)
+                    {
+                        await DrainPendingCapabilityProbeCleanupAsync(_browseClient, info, log, ct, totalBudget: TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+                    }
                 }
                 catch { }
+                finally
+                {
+                    _browseLock.Release();
+                }
             }
 
             if (connectRecSummary.FatalAuthFailed || connectRecSummary.FatalSecurityRejected)

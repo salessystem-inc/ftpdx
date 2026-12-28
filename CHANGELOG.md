@@ -1,3 +1,11 @@
+## [2.7.17] - 2026-12-28
+
+### `FtpTransferEngine.cs` ビルドエラー 2 箇所（CS0103 / CS0120）解消
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - `ConnectAsync`（L7768〜7772）の残置能力プローブ一時ファイル回収呼び出しで誤記していた `_client` を実フィールド名 `_browseClient` へ修正し、未回収チケットが存在する場合のみ `_browseLock` 配下で安全実行するよう整備（CS0103 解消）。
+  - `_inFlightPathGuard` を `_directOverwriteCapabilityCache` と同様に `private static readonly InFlightPathOperationGuard` へ変更し、`DrainPendingCapabilityProbeCleanupAsync`（L25384）および `ProbeDirectOverwriteRenameCapabilityOnceAsync`（L25495）からの参照を統一（CS0120 解消）。
+- v2.7.16 の F1〜F7 全修正（Core 990 件・Windows 47 件・Windows TRX アーティファクト保存・Schema 13・保全マニフェスト Schema 3）はすべて維持。
+
 ## [2.7.16] - 2026-12-28
 
 ### v2.7.15 徹底レビュー全 7 件（F1 P1×1・F2〜F7 P2×6）修正＆結合テスト拡充
