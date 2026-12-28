@@ -207,7 +207,10 @@ public sealed record WorkerJobResult<TClient>(
     string? SecurityRejectedMessage = null,
     bool RequeueJob = false,
     bool DeferForReverify = false,
-    DateTime? DeferReverifyUntilUtc = null) where TClient : class;
+    DateTime? DeferReverifyUntilUtc = null,
+    bool IsJournalFatal = false,
+    string? JournalFatalMessage = null,
+    JournalLoadFailureKind JournalFailureKind = JournalLoadFailureKind.None) where TClient : class;
 
 public sealed record ManagedWorkerPoolSummary(
     int EverConnectedWorkers,
@@ -226,7 +229,10 @@ public sealed record ManagedWorkerPoolSummary(
     string? UnexpectedExceptionMessage = null,
     string? ReplacementLimitMessage = null,
     int DeferredReverifyScheduledCount = 0,
-    int DeferredReverifyExpiredCount = 0)
+    int DeferredReverifyExpiredCount = 0,
+    bool JournalFatal = false,
+    JournalLoadFailureKind JournalFailureKind = JournalLoadFailureKind.None,
+    string? JournalFatalMessage = null)
 {
     public IReadOnlyList<Exception> UnexpectedExceptions => UnexpectedWorkerExceptions ?? Array.Empty<Exception>();
 
@@ -518,7 +524,11 @@ internal sealed record RetryExecutionResult(
     bool IsTransientDeferredRecoverable = false,
     DateTime? DeferReverifyUntilUtc = null,
     bool RequiresClientReset = false,
-    Task? AbandonedPendingOperation = null);
+    Task? AbandonedPendingOperation = null,
+    JournalLoadFailureKind JournalFailureKind = JournalLoadFailureKind.None)
+{
+    public bool IsJournalFatal => JournalFailureKind != JournalLoadFailureKind.None;
+}
 
 /// <summary>
 /// v1.5.0 / v1.5.2 / P2-05 (v1.5.3): プロトコル別の並列数上限・高並列警告閾値・接続制限＆セキュリティ拒否分類を一元管理するポリシー。
@@ -1529,7 +1539,8 @@ public sealed class AutoTurboConcurrencyController
         TimeSpan? maxTotalDeferredWait = null,
         TimeSpan? maxPerJobDeferredWait = null,
         Func<DateTime>? utcNowProvider = null,
-        Action<int>? onDeferredQueueCountChanged = null) where TClient : class
+        Action<int>? onDeferredQueueCountChanged = null,
+        Action<JournalLoadFailureKind, string>? onJournalFatal = null) where TClient : class
     {
         var requeue = new ConcurrentQueue<TJob>();
         // BUILD-02 (v2.3.8): remainingJobs をローカル関数より前に必ず宣言する
@@ -1674,6 +1685,9 @@ public sealed class AutoTurboConcurrencyController
         int abortedBeforeConnect = 0;
         int authFailedFlag = 0;
         int securityRejectedFlag = 0;
+        int journalFatalFlag = 0;
+        int journalFatalKindInt = 0;
+        string? journalFatalMessage = null;
         bool replacementLimitReached = false;
         string? authFailureMessage = null;
         string? securityRejectedMessage = null;
@@ -1686,7 +1700,7 @@ public sealed class AutoTurboConcurrencyController
 
         void TryEvaluateAndApplyThroughput(bool allowLegacySuccessRamp)
         {
-            if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
+            if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0 || Volatile.Read(ref journalFatalFlag) != 0)
                 return;
             int remSnapshot = Volatile.Read(ref remainingJobs);
             // P2-04 (v1.7.2) / P2-03 (v1.7.6): Auto-Turbo OFF (controller == null) の手動並列モードでも残件数込みで定常実測性能を評価
@@ -1903,7 +1917,7 @@ public sealed class AutoTurboConcurrencyController
             int spawnedNow = 0;
             for (int i = 0; i < count; i++)
             {
-                if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
+                if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0 || Volatile.Read(ref journalFatalFlag) != 0)
                     break;
                 if (isReplacement)
                 {
@@ -1949,7 +1963,7 @@ public sealed class AutoTurboConcurrencyController
                     Interlocked.Increment(ref abortedBeforeConnect);
                     return;
                 }
-                if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
+                if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0 || Volatile.Read(ref journalFatalFlag) != 0)
                 {
                     return;
                 }
@@ -2004,7 +2018,7 @@ public sealed class AutoTurboConcurrencyController
                         controller != null &&
                         !ct.IsCancellationRequested &&
                         Volatile.Read(ref authFailedFlag) == 0 &&
-                        Volatile.Read(ref securityRejectedFlag) == 0)
+                        Volatile.Read(ref securityRejectedFlag) == 0 && Volatile.Read(ref journalFatalFlag) == 0 && Volatile.Read(ref journalFatalFlag) == 0)
                     {
                         lock (poolLock)
                         {
@@ -2030,7 +2044,7 @@ public sealed class AutoTurboConcurrencyController
 
                 while (!ct.IsCancellationRequested)
                 {
-                    if (Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
+                    if (Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0 || Volatile.Read(ref journalFatalFlag) != 0)
                         break;
                     if (controller != null && controller.TryRetireIfExcessWorker(wid))
                         break;
@@ -2116,6 +2130,17 @@ public sealed class AutoTurboConcurrencyController
                         break;
                     }
 
+                    if (jobRes.IsJournalFatal)
+                    {
+                        Interlocked.CompareExchange(ref journalFatalMessage, jobRes.JournalFatalMessage ?? "復旧ジャーナルの共通障害により新規転送を保留しました。", null);
+                        if (Interlocked.Exchange(ref journalFatalFlag, 1) == 0)
+                        {
+                            Volatile.Write(ref journalFatalKindInt, (int)jobRes.JournalFailureKind);
+                            onJournalFatal?.Invoke(jobRes.JournalFailureKind, jobRes.JournalFatalMessage ?? "復旧ジャーナルの共通障害により新規転送を保留しました。");
+                        }
+                        break;
+                    }
+
                     // 完了時の並列最適化評価は MarkJobEnded(wid) の直前で実行済み
                 }
             }
@@ -2136,7 +2161,7 @@ public sealed class AutoTurboConcurrencyController
                                       tryReturnHealthyClientOnCleanExitAsync != null &&
                                       !ct.IsCancellationRequested &&
                                       Volatile.Read(ref authFailedFlag) == 0 &&
-                                      Volatile.Read(ref securityRejectedFlag) == 0;
+                                      Volatile.Read(ref securityRejectedFlag) == 0 && Volatile.Read(ref journalFatalFlag) == 0 && Volatile.Read(ref journalFatalFlag) == 0;
                 if (canReturnClean)
                 {
                     await clientSlot.TryReleaseForReuseOrDisposeAsync(tryReturnHealthyClientOnCleanExitAsync, CancellationToken.None);
@@ -2178,7 +2203,7 @@ public sealed class AutoTurboConcurrencyController
                 else if (!requeue.IsEmpty &&
                          !ct.IsCancellationRequested &&
                          Volatile.Read(ref authFailedFlag) == 0 &&
-                         Volatile.Read(ref securityRejectedFlag) == 0 &&
+                         Volatile.Read(ref securityRejectedFlag) == 0 && Volatile.Read(ref journalFatalFlag) == 0 &&
                          Volatile.Read(ref everConnectedWorkers) > 0 &&
                          Volatile.Read(ref currentActive) == 0)
                 {
@@ -2209,7 +2234,7 @@ public sealed class AutoTurboConcurrencyController
                             DateTime nowUtc = nowUtcFn();
                             if (ct.IsCancellationRequested ||
                                 Volatile.Read(ref authFailedFlag) != 0 ||
-                                Volatile.Read(ref securityRejectedFlag) != 0)
+                                Volatile.Read(ref securityRejectedFlag) != 0 || Volatile.Read(ref journalFatalFlag) != 0)
                             {
                                 expiredBatch = deferredItems.Select(x => (x.Job, x.Attempts)).ToList();
                                 deferredItems.Clear();
@@ -2281,11 +2306,13 @@ public sealed class AutoTurboConcurrencyController
         bool finalAuthFailed = Volatile.Read(ref authFailedFlag) != 0;
         bool finalSecRejected = Volatile.Read(ref securityRejectedFlag) != 0;
         var finalUnexpected = unexpectedExceptions.ToList();
+        bool finalJournalFatal = Volatile.Read(ref journalFatalFlag) != 0;
         string? primaryReason = ManagedWorkerPoolSummary.ResolvePrioritizedReason(
             finalAuthFailed, authFailureMessage,
             finalSecRejected, securityRejectedMessage,
             finalUnexpected.Count, unexpectedExceptionMessage,
-            replacementLimitReached, replacementLimitMessage);
+            replacementLimitReached, replacementLimitMessage)
+            ?? (finalJournalFatal ? journalFatalMessage : null);
 
         return new ManagedWorkerPoolSummary(
             EverConnectedWorkers: Volatile.Read(ref everConnectedWorkers),
@@ -2304,7 +2331,10 @@ public sealed class AutoTurboConcurrencyController
             UnexpectedExceptionMessage: unexpectedExceptionMessage,
             ReplacementLimitMessage: replacementLimitMessage,
             DeferredReverifyScheduledCount: Volatile.Read(ref deferredScheduledTotal),
-            DeferredReverifyExpiredCount: Volatile.Read(ref deferredExpiredTotal));
+            DeferredReverifyExpiredCount: Volatile.Read(ref deferredExpiredTotal),
+            JournalFatal: finalJournalFatal,
+            JournalFailureKind: (JournalLoadFailureKind)Volatile.Read(ref journalFatalKindInt),
+            JournalFatalMessage: journalFatalMessage);
     }
 
     /// <summary>

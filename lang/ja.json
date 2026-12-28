@@ -668,6 +668,7 @@
     "menu.cmd.reset_auto_turbo_cap": "⚡ Auto-Turbo 学習上限をリセット(&T)",
     "status.auto_turbo_cap_reset": "Auto-Turbo のサーバー別学習済み並列上限をリセットしました。",
     "msg.transfer_security_stopped": "{0}をセキュリティ検証拒否のため安全停止しました（未完了: {1:N0} 件）: {2}",
+  "msg.transfer_journal_held": "{0}を保留しました: 未送信保留 {1:N0} 件 (完了 {2:N0} / 失敗 {3:N0} / 所要時間: {4}) — 復旧記録を確認後、再試行から再開できます ({5})",
     "msg.transfer_worker_abort_suffix": " / ⚠ 異常終了: {0}",
     "backup.failed_count_suffix": " / ⚠ バックアップ失敗・未確認: {0:N0}件 (新規: {1:N0}件)",
     "status.auto_turbo_optimized": "⚡ Auto-Turbo 最適化済: {0}並列",

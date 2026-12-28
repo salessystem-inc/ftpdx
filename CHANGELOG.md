@@ -1,3 +1,26 @@
+## [2.7.23] - 2026-12-28
+
+### v2.7.22 徹底レビュー全 6 件（R1〜R6 P2×6）＋実機性能改善 2 件（Auto-Turbo 誤減速防止・Journal 負荷最適化）
+- **R1 (P2) 旧 WAL 削除失敗時の世代混在自己生成を完全防止 (`UploadRecoveryJournal.cs`)**:
+  - `_walAppendBlockedByStaleWalFile` を導入し、移行時・通常コンパクション時・cold replay 時の 3 経路すべてで旧 WAL の削除失敗を検知した場合は同一ファイルへの新世代追記を禁止し、削除完了まで安全な原子ベース保存へ退避。
+- **R2 (P2) 転送開始後の共通ジャーナル障害の一括保留＆終了統合失敗時の最終結果保証 (`UploadRecoveryJournal.cs` / `TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - 世代サイドカー読込／書込・現行 WAL 読込／解析／整合性／追記の全例外へ `JournalLoadFailureKind` を付与。
+  - `RetryExecutionResult` → `WorkerJobResult` → `RunManagedWorkerPoolWithSlotAsync` → `TransferResult` へ `IsJournalFatal` を伝播し、検知時点で新規投入を停止・未着手ジョブを一括保留 (`BlockedByJournal=true` / `HeldCount` / `CanceledItems`)。
+  - `ExecuteJobsAsync` の `ulJournalBatchScope.Dispose()` 失敗も捕捉して最終 `TransferResult` へ統合し、完了件数・未完了キュー・原因が GUI へ必ず返る構造へ改善。
+- **R3 (P2) WinForms / Desktop 両 GUI の保留表示＆再開導線対応 (`MainForm.cs` / `MainWindow.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - `msg.transfer_journal_held` を日英追加し、両 GUI で対象 0 件・通常完了 100% 判定より前に `res.BlockedByJournal` を処理して未送信保留件数・原因・再確認／再開案内を正しく表示（`MergeOneTimeAutoRetryResult` 引き継ぎも整合）。
+- **R4 (P2) 手動再試行 (`RetryFailedItemsAsync`)・プレビュー確定転送 (`ExecutePreparedJobsAsync`) の早期事前確認 (`FtpTransferEngine.cs`)**:
+  - リモート事前スキャン・事前バックアップより前に共通プリフライト検証を実行し、不健全な履歴での不要な `MLST`/`LIST`/`RETR`/`STOR` をゼロ化。
+- **R5 (P2) 同期排他・移行 I/O の UI スレッド外実行 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - `PreflightCheckAndMigrateAsync(ct)` を新設し、名前付き Mutex 取得〜読み込み・原本保全・移行〜解放を UI 外の単一ワーカースレッド上で完結。
+- **R6 (P2) 移行前原本一式の厳格保全 (`UploadRecoveryJournal.cs`)**:
+  - `PreservePreMigrationBundleStrictUnlocked` でディレクトリ作成・存在確認・コピーサイズ検証を厳格化し、失敗時は原本（`json`/`wal`/`gen`/`bak`）を一切変更せず `IoOrPermissionError` として安全保留。
+- **実機性能改善 ① Auto-Turbo の復旧保全混入ウィンドウ除外 (`TransferPerformanceMonitor.cs` / `FtpTransferEngine.cs`)**:
+  - `RecordRecoveryPreservationOverhead()` を新設し、過去保留の保全ダウンロード (`RETR`) が発生した評価ウィンドウを速度比較から除外して 8→5 並列への誤減速ロックを解消。
+- **実機性能改善 ② 復旧ジャーナルの WAL 3.0 活用拡大＆fsync 負荷最適化 (`UploadRecoveryJournal.cs`)**:
+  - 既に主ファイルへ永続化済みの無関係な過去リスクエントリが存在しても、今回の対象エントリが通常状態であれば WAL 3.0 高速追記を維持するよう対象単位判定へ適正化。通常バッチ内の冗長な都度 `Flush(true)`・重複 `.bak` コピーを整理しつつ、スキーマ移行・リスク遷移・バッチ終了確定時の完全永続性を維持。
+- **回帰・統合テスト拡充（Core 1,005 → 1,011 件）**: `Schema13UpgradeCompatibilityTests.cs` に R1・R2・R4・R5・R6・Auto-Turbo／WAL 最適化の 6 テストを追加。
+
 ## [2.7.22] - 2026-12-28
 
 ### `Schema13UpgradeCompatibilityTests.cs` テストフィクスチャの `Host`/`User` 一致修正（Core 1,005 件全合格対応・本番コード非変更）

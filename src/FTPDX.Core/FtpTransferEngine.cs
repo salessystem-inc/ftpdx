@@ -7779,7 +7779,7 @@ public class FtpTransferEngine : IAsyncDisposable
             // ・大量の過去保留 (>32件、例: 95件) がある Standard モードでは、MAIN 不在疑いの緊急候補を優先した
             //   短時間パス (最大6秒) 後に即座に通常操作を開放し、実際に繰越／タイムアウトした候補のみをバックグラウンドへ委譲する。
             // ・接続時検証で既に全件評価済み（ManualReviewRequired のみ残存）の場合は不要なバックグラウンド再実行を行わない。
-            var connectJournalPreflight = UploadRecoveryJournal.PreflightCheckAndMigrateStrict();
+            var connectJournalPreflight = await UploadRecoveryJournal.PreflightCheckAndMigrateAsync(ct).ConfigureAwait(false);
             if (connectJournalPreflight.WasMigrated)
             {
                 log($"[復旧ジャーナル自動移行] 接続時に旧形式の転送履歴を最新形式 (Schema {connectJournalPreflight.SchemaVersion}) へ移行しました（保持件数={connectJournalPreflight.EntryCount:N0}件）。");
@@ -20223,7 +20223,7 @@ public class FtpTransferEngine : IAsyncDisposable
         // 共有復旧ジャーナルの健全性検証および旧 Schema 13 (v2.7.7以前 / v2.7.8+) の自動移行を 1 回だけ実施する。
         if (uniqueJobs.Count > 0)
         {
-            var journalPreflight = UploadRecoveryJournal.PreflightCheckAndMigrateStrict();
+            var journalPreflight = await UploadRecoveryJournal.PreflightCheckAndMigrateAsync(ct).ConfigureAwait(false);
             if (journalPreflight.WasMigrated)
             {
                 log($"[復旧ジャーナル自動移行] 旧形式の転送履歴を最新形式 (Schema {journalPreflight.SchemaVersion}) へ安全に移行しました（保持件数={journalPreflight.EntryCount:N0}件）。そのままアップロードを続行します。");
@@ -20316,7 +20316,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         log($"アップロード開始: {uniqueJobs.Count:N0} ファイル -> {remoteBaseDir}");
         handedOffReusableUploadClients = true;
-        var uploadRes = await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize: false, overwritePolicy, log, onProgress, ct, backupSummary: backupSummary, remoteBaseForManifest: remoteBaseDir, remoteArchiveConfig: remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrors.Count, sessionClock: sessionClock, preConnectedClients: reusableUploadClients, batchSmartMetadataCache: batchAc2Cache, preScanWasExecuted: batchOptCtx != null, sharedWireAggregator: batchWireAggUp, preScanInitialStrategy: preScanStrategyUp);
+        var uploadRes = await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize: false, overwritePolicy, log, onProgress, ct, backupSummary: backupSummary, remoteBaseForManifest: remoteBaseDir, remoteArchiveConfig: remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrors.Count, sessionClock: sessionClock, preConnectedClients: reusableUploadClients, batchSmartMetadataCache: batchAc2Cache, preScanWasExecuted: batchOptCtx != null, sharedWireAggregator: batchWireAggUp, preScanInitialStrategy: preScanStrategyUp, journalPreflightAlreadyPassed: true);
         if (scanErrors.Count > 0)
         {
             var mergedFailures = new List<FailedTransferItem>(scanErrors.Count + uploadRes.Failures.Count);
@@ -20377,6 +20377,24 @@ public class FtpTransferEngine : IAsyncDisposable
         if (jobBuildSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.JobBuild] = jobBuildSw.Elapsed;
 
         var uploadJobsForOpt = list.Where(j => j.IsUpload).ToList();
+        if (uploadJobsForOpt.Count > 0)
+        {
+            var prepPreflight = await UploadRecoveryJournal.PreflightCheckAndMigrateAsync(ct).ConfigureAwait(false);
+            if (prepPreflight.WasMigrated)
+            {
+                log($"[復旧ジャーナル自動移行] 旧形式の転送履歴を最新形式 (Schema {prepPreflight.SchemaVersion}) へ安全に移行しました（保持件数={prepPreflight.EntryCount:N0}件）。そのままアップロードを続行します。");
+            }
+            else if (!prepPreflight.IsHealthy)
+            {
+                log($"[復旧ジャーナル共通保護停止] 転送履歴を読み込めないため {list.Count:N0} 件を未送信のまま保留しました（分類={prepPreflight.FailureKind}）: {prepPreflight.DiagnosticMessage}");
+                var blockedPrepRes = BuildJournalBlockedTransferResult(
+                    list, scanErrList, backupSummary: null, prepPreflight,
+                    BuildSiteKey(connInfoSnapshot), connInfoSnapshot, _activeSessionId,
+                    priorPhaseDurations: priorPhases, enableAutoTurbo: enableAutoTurbo, sessionClock: sessionClock);
+                LastTransferPerformanceReport = blockedPrepRes.PerformanceReport;
+                return blockedPrepRes;
+            }
+        }
         var reusablePreparedClients = new ConcurrentQueue<IRemoteStorageClient>();
         bool handedOffPreparedClients = false;
         UploadBatchOptimizationContext? batchOptCtx = null;
@@ -20456,7 +20474,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         log($"プレビュー済みジョブの転送を開始: {list.Count:N0} ファイル");
         handedOffPreparedClients = true;
-        var res = await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct, localBaseRootDir, backupSummary, remoteBaseForManifest, remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrList.Count, sessionClock: sessionClock, preConnectedClients: reusablePreparedClients, batchSmartMetadataCache: batchPreparedAc2Cache, preScanWasExecuted: batchOptCtx != null, sharedWireAggregator: batchWireAggPrep, preScanInitialStrategy: preScanStrategyPrep);
+        var res = await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct, localBaseRootDir, backupSummary, remoteBaseForManifest, remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrList.Count, sessionClock: sessionClock, preConnectedClients: reusablePreparedClients, batchSmartMetadataCache: batchPreparedAc2Cache, preScanWasExecuted: batchOptCtx != null, sharedWireAggregator: batchWireAggPrep, preScanInitialStrategy: preScanStrategyPrep, journalPreflightAlreadyPassed: uploadJobsForOpt.Count > 0);
         if (scanErrList.Count > 0)
         {
             var merged = new List<FailedTransferItem>(scanErrList.Count + res.Failures.Count);
@@ -21286,7 +21304,10 @@ public class FtpTransferEngine : IAsyncDisposable
             FatalAbortReason = mergedFatal,
             UnexpectedWorkerExceptionCount = mergedUnexpected,
             PerformanceReport = mergedPerf,
-            DirectOverwriteUnverifiedSizeCount = firstPass.DirectOverwriteUnverifiedSizeCount + retryPass.DirectOverwriteUnverifiedSizeCount
+            DirectOverwriteUnverifiedSizeCount = firstPass.DirectOverwriteUnverifiedSizeCount + retryPass.DirectOverwriteUnverifiedSizeCount,
+            BlockedByJournal = retryPass.BlockedByJournal,
+            HeldCount = retryPass.BlockedByJournal ? retryPass.HeldCount : 0,
+            JournalFailureKind = retryPass.BlockedByJournal ? retryPass.JournalFailureKind : JournalLoadFailureKind.None
         };
     }
 
@@ -21591,6 +21612,24 @@ public class FtpTransferEngine : IAsyncDisposable
 
         var sessionClock = new TransferSessionClock();
         var priorPhases = new Dictionary<TransferPhaseKind, TimeSpan>();
+        if (upJobs.Count > 0)
+        {
+            var retryPreflight = await UploadRecoveryJournal.PreflightCheckAndMigrateAsync(ct).ConfigureAwait(false);
+            if (retryPreflight.WasMigrated)
+            {
+                log($"[復旧ジャーナル自動移行] 旧形式の転送履歴を最新形式 (Schema {retryPreflight.SchemaVersion}) へ安全に移行しました（保持件数={retryPreflight.EntryCount:N0}件）。再試行を続行します。");
+            }
+            else if (!retryPreflight.IsHealthy)
+            {
+                log($"[復旧ジャーナル共通保護停止] 転送履歴を読み込めないため {finalJobs.Count:N0} 件を未送信のまま保留しました（分類={retryPreflight.FailureKind}）: {retryPreflight.DiagnosticMessage}");
+                var blockedRetryRes = BuildJournalBlockedTransferResult(
+                    finalJobs, scanErrors, backupSummary: null, retryPreflight,
+                    activeSiteKey, connInfoSnapshot, _activeSessionId,
+                    priorPhaseDurations: priorPhases, enableAutoTurbo: enableAutoTurbo, sessionClock: sessionClock);
+                LastTransferPerformanceReport = blockedRetryRes.PerformanceReport;
+                return blockedRetryRes;
+            }
+        }
         var reusableRetryClients = new ConcurrentQueue<IRemoteStorageClient>();
         bool handedOffRetryClients = false;
         UploadBatchOptimizationContext? batchOptCtx = null;
@@ -21665,7 +21704,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         log($"失敗／未完了ジョブの再試行を開始: {finalJobs.Count:N0} ファイル (再探索エラー: {scanErrors.Count:N0} 件)");
         handedOffRetryClients = true;
-        var res = await ExecuteJobsAsync(finalJobs, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct, localBaseRootDir, backupSummary, remoteBaseForManifest, remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrors.Count, sessionClock: sessionClock, preConnectedClients: reusableRetryClients, batchSmartMetadataCache: batchRetryAc2Cache, preScanWasExecuted: batchOptCtx != null, sharedWireAggregator: batchWireAggRet, preScanInitialStrategy: preScanStrategyRet);
+        var res = await ExecuteJobsAsync(finalJobs, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct, localBaseRootDir, backupSummary, remoteBaseForManifest, remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrors.Count, sessionClock: sessionClock, preConnectedClients: reusableRetryClients, batchSmartMetadataCache: batchRetryAc2Cache, preScanWasExecuted: batchOptCtx != null, sharedWireAggregator: batchWireAggRet, preScanInitialStrategy: preScanStrategyRet, journalPreflightAlreadyPassed: upJobs.Count > 0);
         if (scanErrors.Count > 0)
         {
             var merged = new List<FailedTransferItem>(scanErrors.Count + res.Failures.Count);
@@ -29780,7 +29819,9 @@ public class FtpTransferEngine : IAsyncDisposable
         bool securityRejected = false,
         string? fatalAbortReason = null,
         int unexpectedExceptionCount = 0,
-        IReadOnlyDictionary<int, UploadJobSourceIdentityState>? uploadJobSourceStates = null)
+        IReadOnlyDictionary<int, UploadJobSourceIdentityState>? uploadJobSourceStates = null,
+        bool blockedByJournal = false,
+        JournalLoadFailureKind journalFailureKind = JournalLoadFailureKind.None)
     {
         int newlyFailed = 0;
         for (int i = 0; i < jobs.Count; i++)
@@ -29823,6 +29864,25 @@ public class FtpTransferEngine : IAsyncDisposable
                         connInfo.User,
                         sessionId,
                         IsCanceledIncomplete: true,
+                        SourceIdentity: preservedSrcId,
+                        SourceProofState: preservedProofState));
+                }
+                else if (blockedByJournal && !authFailed && !securityRejected)
+                {
+                    string holdReason = $"復旧ジャーナル共通障害({journalFailureKind})のため未送信保留";
+                    jobStates[i] = JobLifecycleState.Canceled;
+                    canceledItems.Add(new FailedTransferItem(
+                        protectedJob,
+                        holdReason,
+                        DateTime.Now,
+                        siteKey,
+                        connInfo.Host,
+                        connInfo.Port,
+                        connInfo.User,
+                        sessionId,
+                        IsCanceledIncomplete: true,
+                        FailureKind: TransferFailureKind.NonRetryableSafetyStop,
+                        NonRetryableOutcome: SafeUploadOutcome.RecoveryRequired,
                         SourceIdentity: preservedSrcId,
                         SourceProofState: preservedProofState));
                 }
@@ -30417,7 +30477,8 @@ public class FtpTransferEngine : IAsyncDisposable
         BoundedSmartMetadataCache? batchSmartMetadataCache = null,
         bool preScanWasExecuted = false,
         StreamingWireTelemetryAggregator? sharedWireAggregator = null,
-        string? preScanInitialStrategy = null)
+        string? preScanInitialStrategy = null,
+        bool journalPreflightAlreadyPassed = false)
     {
         var connInfoSnapshot = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
         var profileSnapshot = _negotiatedProfile;
@@ -30466,9 +30527,9 @@ public class FtpTransferEngine : IAsyncDisposable
             return preCancelRes;
         }
 
-        if (jobs.Any(j => j.IsUpload))
+        if (!journalPreflightAlreadyPassed && jobs.Any(j => j.IsUpload))
         {
-            var ejPreflight = UploadRecoveryJournal.PreflightCheckAndMigrateStrict();
+            var ejPreflight = await UploadRecoveryJournal.PreflightCheckAndMigrateAsync(ct).ConfigureAwait(false);
             if (ejPreflight.WasMigrated)
             {
                 log($"[復旧ジャーナル自動移行] 旧形式の転送履歴を最新形式 (Schema {ejPreflight.SchemaVersion}) へ安全に移行しました（保持件数={ejPreflight.EntryCount:N0}件）。");
@@ -31285,8 +31346,13 @@ public class FtpTransferEngine : IAsyncDisposable
             catch { }
         }, CancellationToken.None);
 
+        int journalFatalFlag = 0;
+        int journalFatalKindInt = 0;
+        string? journalFatalMessage = null;
+        string? batchScopeDisposeJournalError = null;
+        JournalLoadFailureKind batchScopeDisposeJournalKind = JournalLoadFailureKind.None;
+        var ulJournalBatchScope = hasUploadJobs ? UploadRecoveryJournal.BeginBatchScope(waitDur => perfMonitor.RecordLockWaitDuration(waitDur), opDur => perfMonitor.RecordJournalOperationDuration(opDur)) : null;
         using (var _dlOwnershipBatchScope = hasDownloadJobs ? DownloadPathOwnershipMap.BeginBatchCommitScope(waitDur => perfMonitor.RecordLockWaitDuration(waitDur)) : null)
-        using (var _ulJournalBatchScope = hasUploadJobs ? UploadRecoveryJournal.BeginBatchScope(waitDur => perfMonitor.RecordLockWaitDuration(waitDur), opDur => perfMonitor.RecordJournalOperationDuration(opDur)) : null)
         try
         {
         using (perfMonitor.MeasurePhase(TransferPhaseKind.FileTransfer))
@@ -32013,6 +32079,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                                 explicitOverwriteApproved = stBatch == 1;
                                             }
 
+                                            perfMonitor.RecordRecoveryPreservationOverhead();
                                             stageWatchdog.EnterStage(workerIdx, TransferStageKind.AutoRecovery, job.RemotePath);
                                             var (preRecRes, handoverToken) = await TryRecoverBlockingEntryForReuploadAsync(
                                                 workerClient,
@@ -32539,6 +32606,61 @@ public class FtpTransferEngine : IAsyncDisposable
                             }
                         }
                     }
+                    else if (retryRes.IsJournalFatal)
+                    {
+                        if (clientSlot.Current != null)
+                        {
+                            taintedPoolClients[clientSlot.Current] = 1;
+                        }
+                        long prevRep = Interlocked.Exchange(ref jobReportedStreamBytes[jobIndex], 0);
+                        if (prevRep > 0)
+                        {
+                            Interlocked.Add(ref totalBytes, -prevRep);
+                            perfMonitor.RecordBytesProgress(-prevRep);
+                            perfMonitor.RecordDiscardedBytes(prevRep);
+                        }
+                        pendingPostVerifyPaths.TryRemove(job.RemotePath, out _);
+                        if (Interlocked.Exchange(ref journalFatalFlag, 1) == 0)
+                        {
+                            Volatile.Write(ref journalFatalKindInt, (int)retryRes.JournalFailureKind);
+                            journalFatalMessage = lastErr ?? $"復旧ジャーナルの共通障害({retryRes.JournalFailureKind})を検知しました";
+                            log($"[復旧ジャーナル共通保護停止] 転送中に共通障害を検知したため新規転送の投入を停止し、未着手ファイルを保留します（分類={retryRes.JournalFailureKind}）: {journalFatalMessage}");
+                        }
+                        bool hadTransmittedBytes = job.IsUpload && jobSourceState != null && jobSourceState.HasTransmittedAnyBytes;
+                        if (hadTransmittedBytes)
+                        {
+                            jobStates[jobIndex] = JobLifecycleState.Failed;
+                            Interlocked.Increment(ref failed);
+                            perfMonitor.RecordFileFailed();
+                            var (failedSrcId, failedProofSt) = jobSourceState!.BuildFailedItemSourceProof(job.ExpectedSourceIdentity);
+                            failures.Add(new FailedTransferItem(
+                                job,
+                                lastErr ?? "復旧ジャーナル共通障害（送信後の結果要確認）",
+                                DateTime.Now,
+                                siteKey,
+                                connInfoSnapshot.Host,
+                                connInfoSnapshot.Port,
+                                connInfoSnapshot.User,
+                                sessionId,
+                                IsCanceledIncomplete: false,
+                                FailureKind: TransferFailureKind.NonRetryableSafetyStop,
+                                NonRetryableOutcome: SafeUploadOutcome.RecoveryRequired,
+                                SourceIdentity: failedSrcId,
+                                SourceProofState: failedProofSt));
+                        }
+                        else
+                        {
+                            jobStates[jobIndex] = JobLifecycleState.Pending;
+                        }
+                        ReportProgressNow();
+                        return new WorkerJobResult<IRemoteStorageClient>(
+                            UpdatedClient: clientSlot.Current,
+                            CompletedForRampUp: false,
+                            IsAuthFatal: false,
+                            IsJournalFatal: true,
+                            JournalFatalMessage: lastErr,
+                            JournalFailureKind: retryRes.JournalFailureKind);
+                    }
                     else
                     {
                         if (clientSlot.Current != null)
@@ -32846,7 +32968,16 @@ public class FtpTransferEngine : IAsyncDisposable
                         SourceProofState: expProofState));
                 }
             },
-            onDeferredQueueCountChanged: cnt => Interlocked.Exchange(ref liveDeferredQueueCount, cnt));
+            onDeferredQueueCountChanged: cnt => Interlocked.Exchange(ref liveDeferredQueueCount, cnt),
+            onJournalFatal: (jKind, jMsg) =>
+            {
+                if (Interlocked.Exchange(ref journalFatalFlag, 1) == 0)
+                {
+                    Volatile.Write(ref journalFatalKindInt, (int)jKind);
+                    journalFatalMessage = jMsg;
+                    log($"[復旧ジャーナル共通保護停止] 転送中に共通障害を検知したため新規転送の投入を停止し、未着手ファイルを保留します（分類={jKind}）: {jMsg}");
+                }
+            });
         }
         finally
         {
@@ -32920,6 +33051,27 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 try { await unusedCli.DisposeAsync(); } catch { }
             }
+            if (ulJournalBatchScope != null)
+            {
+                try
+                {
+                    ulJournalBatchScope.Dispose();
+                }
+                catch (NonRetryableTransferException scopeNrEx)
+                {
+                    batchScopeDisposeJournalKind = scopeNrEx.JournalFailureKind != JournalLoadFailureKind.None
+                        ? scopeNrEx.JournalFailureKind
+                        : JournalLoadFailureKind.IoOrPermissionError;
+                    batchScopeDisposeJournalError = scopeNrEx.Message;
+                    log($"[復旧ジャーナル終了統合警告・分類={batchScopeDisposeJournalKind}] {scopeNrEx.Message}");
+                }
+                catch (Exception scopeEx)
+                {
+                    batchScopeDisposeJournalKind = JournalLoadFailureKind.IoOrPermissionError;
+                    batchScopeDisposeJournalError = scopeEx.Message;
+                    log($"[復旧ジャーナル終了統合警告] {scopeEx.Message}");
+                }
+            }
         }
 
         var engineFinalizeSw = Stopwatch.StartNew();
@@ -32956,6 +33108,15 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
         // P1-04 / P2-11: キャンセル・認証停止・その他中断のすべての未完了ジョブ回収で RequireNonOverwriteOnRetry を引き継ぐ
+        bool midTransferJournalBlocked =
+            Volatile.Read(ref journalFatalFlag) != 0 ||
+            transferPoolSummary.JournalFatal ||
+            !string.IsNullOrWhiteSpace(batchScopeDisposeJournalError);
+        var finalJournalFailureKind =
+            transferPoolSummary.JournalFailureKind != JournalLoadFailureKind.None ? transferPoolSummary.JournalFailureKind :
+            (JournalLoadFailureKind)Volatile.Read(ref journalFatalKindInt) != JournalLoadFailureKind.None ? (JournalLoadFailureKind)Volatile.Read(ref journalFatalKindInt) :
+            batchScopeDisposeJournalKind;
+
         int extraFailed = CollectUnfinishedJobsWithSafetyFlags(
             jobs,
             jobStates,
@@ -32969,9 +33130,11 @@ public class FtpTransferEngine : IAsyncDisposable
             canceledItems,
             failures,
             securityRejected: transferPoolSummary.SecurityRejected,
-            fatalAbortReason: transferPoolSummary.FatalErrorMessage,
+            fatalAbortReason: transferPoolSummary.FatalErrorMessage ?? journalFatalMessage ?? batchScopeDisposeJournalError,
             unexpectedExceptionCount: transferPoolSummary.UnexpectedExceptions.Count,
-            uploadJobSourceStates: uploadJobSourceStates);
+            uploadJobSourceStates: uploadJobSourceStates,
+            blockedByJournal: midTransferJournalBlocked,
+            journalFailureKind: finalJournalFailureKind);
         if (extraFailed > 0) Interlocked.Add(ref failed, extraFailed);
 
         ReportProgressNow();
@@ -33044,6 +33207,14 @@ public class FtpTransferEngine : IAsyncDisposable
             TryResumeBackgroundRecoveryIfNeeded(connInfoSnapshot, profileSnapshot, lockedEnc, sessionId, log);
         }
 
+        string? combinedFatalAbort = transferPoolSummary.FatalErrorMessage ?? journalFatalMessage;
+        if (!string.IsNullOrWhiteSpace(batchScopeDisposeJournalError))
+        {
+            combinedFatalAbort = string.IsNullOrWhiteSpace(combinedFatalAbort)
+                ? $"復旧ジャーナル終了統合失敗({batchScopeDisposeJournalKind}): {batchScopeDisposeJournalError}"
+                : $"{combinedFatalAbort} / 終了統合失敗({batchScopeDisposeJournalKind}): {batchScopeDisposeJournalError}";
+        }
+
         return new TransferResult(
             Completed: Volatile.Read(ref completed),
             Skipped: Volatile.Read(ref skipped),
@@ -33054,10 +33225,13 @@ public class FtpTransferEngine : IAsyncDisposable
             CanceledCount: canceledItems.Count,
             CanceledItems: canceledItems,
             SecurityRejected: transferPoolSummary.SecurityRejected,
-            FatalAbortReason: transferPoolSummary.FatalErrorMessage,
+            FatalAbortReason: combinedFatalAbort,
             UnexpectedWorkerExceptionCount: transferPoolSummary.UnexpectedExceptions.Count,
             PerformanceReport: finalPerfReport,
-            DirectOverwriteUnverifiedSizeCount: finalPerfReport.AutoRecovery3?.DirectOverwriteUnverifiedSizeFiles ?? 0);
+            DirectOverwriteUnverifiedSizeCount: finalPerfReport.AutoRecovery3?.DirectOverwriteUnverifiedSizeFiles ?? 0,
+            BlockedByJournal: midTransferJournalBlocked,
+            HeldCount: midTransferJournalBlocked ? canceledItems.Count : 0,
+            JournalFailureKind: finalJournalFailureKind);
     }
 
     /// <summary>
@@ -33604,7 +33778,8 @@ public class FtpTransferEngine : IAsyncDisposable
                         FailureKind: TransferFailureKind.NonRetryableSafetyStop,
                         NonRetryableOutcome: nonRetryEx.Outcome,
                         RequiresClientReset: nonRetryEx.RequiresClientReset,
-                        AbandonedPendingOperation: nonRetryEx.AbandonedPendingOperation);
+                        AbandonedPendingOperation: nonRetryEx.AbandonedPendingOperation,
+                        JournalFailureKind: nonRetryEx.JournalFailureKind);
                 }
 
                 if (TransferConcurrencyPolicy.IsSecurityRejectionConnectError(ex))

@@ -668,6 +668,7 @@
     "menu.cmd.reset_auto_turbo_cap": "⚡ Reset Auto-Turbo Learned Caps(&T)",
     "status.auto_turbo_cap_reset": "Auto-Turbo learned per-server concurrency caps have been reset.",
     "msg.transfer_security_stopped": "{0} stopped safely due to security verification rejection (incomplete: {1:N0}): {2}",
+  "msg.transfer_journal_held": "{0} held: {1:N0} unsent held (Completed {2:N0} / Failed {3:N0} / Elapsed: {4}) — verify recovery journal then resume via Retry ({5})",
     "msg.transfer_worker_abort_suffix": " / ⚠ Aborted: {0}",
     "backup.failed_count_suffix": " / ⚠ Backup Failed/Unverified: {0:N0} (New: {1:N0})",
     "status.auto_turbo_optimized": "⚡ Auto-Turbo Optimized: {0}x",

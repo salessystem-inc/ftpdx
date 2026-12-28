@@ -1,3 +1,24 @@
+## [2.7.23] - 2026-12-28
+
+### Resolve All 6 P2 Issues From v2.7.22 Review (R1–R6) + 2 Real-Device Performance Optimizations
+- **R1 (P2) Prevent WAL Generation Mixing When Old WAL Deletion Fails (`UploadRecoveryJournal.cs`)**:
+  - Added `_walAppendBlockedByStaleWalFile` across migration, normal compaction, and cold replay so new-generation records are never appended into an undeleted stale WAL file.
+- **R2 (P2) Batch-Wide Hold & Guaranteed Final Result on Mid-Transfer Journal Failures (`UploadRecoveryJournal.cs` / `TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - Tagged all generation sidecar, current WAL read/parse/integrity, and WAL append exceptions with `JournalLoadFailureKind`, propagated `IsJournalFatal` through worker pool to `TransferResult`, and captured `EndBatchScopeStrict` disposal errors into the returned `TransferResult` so completed counts and held queues are never lost.
+- **R3 (P2) Dedicated Journal-Held UI Status in WinForms & Desktop (`MainForm.cs` / `MainWindow.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - Added `msg.transfer_journal_held` (JA/EN) and handled `res.BlockedByJournal` before zero-file and 100%-complete checks in both UIs (and preserved flags across `MergeOneTimeAutoRetryResult`).
+- **R4 (P2) Early Journal Preflight in `RetryFailedItemsAsync` & `ExecutePreparedJobsAsync` (`FtpTransferEngine.cs`)**:
+  - Executed common journal preflight before remote pre-scan and backup across all upload entry points, eliminating wasted `MLST`/`LIST`/`RETR`/`STOR` on unhealthy journals.
+- **R5 (P2) Off-UI-Thread Async Journal Preflight (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - Added `PreflightCheckAndMigrateAsync(ct)` keeping Mutex acquisition, read/backup/migration, and release on a single background thread.
+- **R6 (P2) Fail-Closed Pre-Migration Bundle Preservation (`UploadRecoveryJournal.cs`)**:
+  - Replaced silent `TryPreservePreMigrationBundleUnlocked` with `PreservePreMigrationBundleStrictUnlocked`, verifying copy sizes and keeping all original files untouched on failure.
+- **Performance Optimization #1: Auto-Turbo Recovery-Preservation Window Exclusion (`TransferPerformanceMonitor.cs` / `FtpTransferEngine.cs`)**:
+  - Added `RecordRecoveryPreservationOverhead()` so evaluation windows containing past-recovery `RETR` preservation bursts do not trigger false Auto-Turbo downscales.
+- **Performance Optimization #2: Journal WAL 3.0 Eligibility & fsync Reduction (`UploadRecoveryJournal.cs`)**:
+  - Scoped risky-entry WAL bypass to the mutated entry itself so unrelated persisted `ManualReviewRequired` entries do not disable WAL 3.0 fast-append for normal uploads, and reserved full `Flush(true)` for migrations, forced compactions, and non-batch writes.
+- **Tests (1,005 -> 1,011 Core Tests)**: Added 6 regression tests covering R1, R2, R4, R5, R6, Auto-Turbo window exclusion, and WAL fast-append with unrelated risky entries.
+
 ## [2.7.22] - 2026-12-28
 
 ### Fix `Host`/`User` Consistency in `Schema13UpgradeCompatibilityTests.cs` Fixture (1,005 Core Tests Full Pass, Production Code Unchanged)

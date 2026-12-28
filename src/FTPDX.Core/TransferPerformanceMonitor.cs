@@ -1478,6 +1478,17 @@ public sealed class TransferPerformanceMonitor
             _windowHadRetryOrRollback = true;
         }
     }
+    /// <summary>
+    /// v2.7.23: 過去の復旧保留に対する保全ダウンロード(RETR)・再検証が発生した評価ウィンドウを
+    /// Auto-Turbo の速度比較対象から除外し、一時的な復旧負荷による誤減速・低並列ロックを防止する。
+    /// </summary>
+    public void RecordRecoveryPreservationOverhead()
+    {
+        lock (_sync)
+        {
+            _windowHadRetryOrRollback = true;
+        }
+    }
     public void RecordThrottleHit(TimeSpan? waitDuration = null)
     {
         Interlocked.Increment(ref _throttleHitCount);

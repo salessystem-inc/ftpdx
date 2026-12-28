@@ -1047,6 +1047,7 @@ internal static class UploadRecoveryJournal
     private static long _walBaseGen;
     private static long _walSeq;
     private static int _walLineCount;
+    private static bool _walAppendBlockedByStaleWalFile;
     private static string _walChainHash = "";
     private static bool _cachedWalExists;
     private static long _cachedWalLength;
@@ -1316,10 +1317,23 @@ internal static class UploadRecoveryJournal
                 try
                 {
                     // v1.9.0: バッチ終了時に未コンパクションの WAL があれば recovery_journal.json へ原子的に統合確定し .wal を削除
-                    if (_walLineCount > 0 || File.Exists(WalPath))
+                    if (_walLineCount > 0 || (File.Exists(WalPath) && !_walAppendBlockedByStaleWalFile))
                     {
                         var latestDoc = LoadDocumentStrictUnlocked();
                         SaveDocumentStrictUnlocked(latestDoc, forceCompactWal: true);
+                    }
+                    else if (File.Exists(WalPath) && _walAppendBlockedByStaleWalFile)
+                    {
+                        try { File.Delete(WalPath); } catch { }
+                        _walAppendBlockedByStaleWalFile = File.Exists(WalPath);
+                        if (_batchSidecarPending && _batchHighestPersistedGen > 0)
+                        {
+                            long liveSidecar = ReadGenerationSidecarStrict() ?? 0;
+                            if (_batchHighestPersistedGen > liveSidecar)
+                            {
+                                WriteGenerationSidecarAtomic(_batchHighestPersistedGen, durableFlushToDisk: true);
+                            }
+                        }
                     }
                     else if (_batchSidecarPending && _batchHighestPersistedGen > 0)
                     {
@@ -2695,19 +2709,21 @@ internal static class UploadRecoveryJournal
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
                 $"復旧ジャーナル世代ファイル({GenerationSidecarPath})を読み取れません: {ex.Message}",
-                ex);
+                ex,
+                journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
         }
 
         if (!long.TryParse(s, out long g) || g < 1)
         {
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
-                $"復旧ジャーナル世代ファイル({GenerationSidecarPath})が破損しています（値: '{s}'）。世代逆行防止のため安全停止しました。");
+                $"復旧ジャーナル世代ファイル({GenerationSidecarPath})が破損しています（値: '{s}'）。世代逆行防止のため安全停止しました。",
+                journalFailureKind: JournalLoadFailureKind.GenerationMismatch);
         }
         return g;
     }
 
-    private static void WriteGenerationSidecarAtomic(long generation)
+    private static void WriteGenerationSidecarAtomic(long generation, bool durableFlushToDisk = false)
     {
         string tmpGen = $"{GenerationSidecarPath}.{Guid.NewGuid():N}.ftpdxtmp";
         try
@@ -2716,7 +2732,7 @@ internal static class UploadRecoveryJournal
             using (var gfs = new FileStream(tmpGen, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 gfs.Write(genBytes, 0, genBytes.Length);
-                gfs.Flush(flushToDisk: true);
+                if (durableFlushToDisk) gfs.Flush(flushToDisk: true);
             }
             File.Move(tmpGen, GenerationSidecarPath, overwrite: true);
         }
@@ -2726,7 +2742,8 @@ internal static class UploadRecoveryJournal
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
                 $"復旧ジャーナル世代ファイルの更新に失敗しました: {ex.Message}",
-                ex);
+                ex,
+                journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
         }
     }
 
@@ -3387,22 +3404,61 @@ internal static class UploadRecoveryJournal
         }
     }
 
-    private static void TryPreservePreMigrationBundleUnlocked(int fromSchemaVersion, long generation)
+    internal sealed record PreMigrationBackupResult(
+        bool Succeeded,
+        string? BackupDirectory,
+        IReadOnlyList<string> PreservedFiles,
+        string ErrorDetail = "");
+
+    private static PreMigrationBackupResult PreservePreMigrationBundleStrictUnlocked(int fromSchemaVersion, long generation)
     {
+        string backupRoot = Path.Combine(EffectiveDirectory, "migration_backups");
+        string migId = $"{DateTime.UtcNow:yyyyMMddHHmmssfff}_{Guid.NewGuid().ToString("N")[..6]}";
+        string migDir = Path.Combine(backupRoot, $"v{fromSchemaVersion}_g{generation}_{migId}");
+        var preserved = new List<string>(4);
+        bool createdMigDir = false;
         try
         {
-            string migId = $"{DateTime.UtcNow:yyyyMMddHHmmssfff}_{Guid.NewGuid().ToString("N")[..6]}";
-            string migDir = Path.Combine(EffectiveDirectory, "migration_backups", $"v{fromSchemaVersion}_g{generation}_{migId}");
+            if (File.Exists(backupRoot))
+            {
+                throw new IOException($"移行前保全ディレクトリ({backupRoot})が通常ファイルで占有されているため作成できません。");
+            }
             Directory.CreateDirectory(migDir);
+            createdMigDir = true;
+
             foreach (string src in new[] { JournalPath, WalPath, GenerationSidecarPath, BackupJournalPath })
             {
-                if (File.Exists(src))
+                if (!PathExistsOrThrowIfInaccessible(src))
                 {
-                    File.Copy(src, Path.Combine(migDir, Path.GetFileName(src)), overwrite: true);
+                    continue;
                 }
+                long expectedLen = new FileInfo(src).Length;
+                string dst = Path.Combine(migDir, Path.GetFileName(src));
+                File.Copy(src, dst, overwrite: false);
+                var dstFi = new FileInfo(dst);
+                if (!dstFi.Exists || dstFi.Length != expectedLen)
+                {
+                    throw new IOException($"移行前原本コピーのサイズ検証に失敗しました: {Path.GetFileName(src)}");
+                }
+                preserved.Add(dst);
             }
+
+            return new PreMigrationBackupResult(true, migDir, preserved);
         }
-        catch { }
+        catch (NonRetryableTransferException)
+        {
+            if (createdMigDir) { try { Directory.Delete(migDir, recursive: true); } catch { } }
+            throw;
+        }
+        catch (Exception ex)
+        {
+            if (createdMigDir) { try { Directory.Delete(migDir, recursive: true); } catch { } }
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"旧スキーマ(v{fromSchemaVersion})移行前の原本一式保全に失敗したため、原本を保護して移行を安全保留しました: {ex.Message}",
+                ex,
+                journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
+        }
     }
 
     private static JournalParseKind TryParseJournalFile(string path, out UploadJournalDocument doc)
@@ -4456,8 +4512,8 @@ internal static class UploadRecoveryJournal
                     $"旧スキーマ復旧ジャーナルの世代番号({primaryDoc.Generation})が最新記録({expectedMinGen.Value})より古いため、巻き戻りを検知して安全停止しました。",
                     journalFailureKind: JournalLoadFailureKind.GenerationMismatch);
             }
-            TryPreservePreMigrationBundleUnlocked(observedSchemaVer, primaryDoc.Generation);
-            SaveDocumentStrictUnlocked(primaryDoc, forceCompactWal: true);
+            _ = PreservePreMigrationBundleStrictUnlocked(observedSchemaVer, primaryDoc.Generation);
+            SaveDocumentStrictUnlocked(primaryDoc, forceCompactWal: true, isMigration: true);
             _lastLoadPerformedMigration = true;
             return primaryDoc;
         }
@@ -4471,8 +4527,8 @@ internal static class UploadRecoveryJournal
                     $"最新世代記録(Generation={expectedMinGen.Value})が存在する環境で世代番号のない旧形式ジャーナルが検出されました。古いバックアップへの巻き戻りを防ぐため安全停止しました。",
                     journalFailureKind: JournalLoadFailureKind.GenerationMismatch);
             }
-            TryPreservePreMigrationBundleUnlocked(0, 0);
-            SaveDocumentStrictUnlocked(primaryDoc);
+            _ = PreservePreMigrationBundleStrictUnlocked(0, 0);
+            SaveDocumentStrictUnlocked(primaryDoc, forceCompactWal: true, isMigration: true);
             _lastLoadPerformedMigration = true;
             return primaryDoc;
         }
@@ -4561,7 +4617,7 @@ internal static class UploadRecoveryJournal
                 FailureKind: JournalLoadFailureKind.IoOrPermissionError,
                 DiagnosticMessage: $"復旧ジャーナルのアクセスに失敗しました ({ex.GetType().Name}): {ex.Message}");
         }
-        catch (Exception ex)
+        catch (TimeoutException tex)
         {
             return new JournalPreflightResult(
                 IsHealthy: false,
@@ -4569,9 +4625,37 @@ internal static class UploadRecoveryJournal
                 EntryCount: 0,
                 SchemaVersion: 0,
                 Generation: 0,
-                FailureKind: JournalLoadFailureKind.InvalidSchemaStructureOrEnum,
+                FailureKind: JournalLoadFailureKind.IoOrPermissionError,
+                DiagnosticMessage: $"他プロセスの復旧ジャーナル排他ロック解放待機がタイムアウトしました: {tex.Message}");
+        }
+        catch (Exception ex)
+        {
+            var kind = ex.Message.Contains("ロック", StringComparison.Ordinal) || ex is TimeoutException
+                ? JournalLoadFailureKind.IoOrPermissionError
+                : JournalLoadFailureKind.InvalidSchemaStructureOrEnum;
+            return new JournalPreflightResult(
+                IsHealthy: false,
+                WasMigrated: false,
+                EntryCount: 0,
+                SchemaVersion: 0,
+                Generation: 0,
+                FailureKind: kind,
                 DiagnosticMessage: ex.Message);
         }
+    }
+
+    /// <summary>
+    /// v2.7.23 (R5): 名前付き Mutex の取得・読み込み・原本保全・移行・解放を
+    /// UI スレッド外の単一ワーカースレッド上で完結させ、UI 描画・ログ更新・停止操作の応答性を維持する。
+    /// </summary>
+    public static Task<JournalPreflightResult> PreflightCheckAndMigrateAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.Run(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return PreflightCheckAndMigrateStrict();
+        }, ct);
     }
 
     private static bool IsRiskyJournalState(UploadJournalState state)
@@ -5706,6 +5790,7 @@ internal static class UploadRecoveryJournal
         string wp = WalPath;
         if (!PathExistsOrThrowIfInaccessible(wp))
         {
+            _walAppendBlockedByStaleWalFile = false;
             _walBaseGen = primaryDoc.Generation;
             _walSeq = 0;
             _walLineCount = 0;
@@ -5723,7 +5808,8 @@ internal static class UploadRecoveryJournal
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
                 $"復旧ジャーナルWAL({wp})の読み込みに失敗したため安全停止しました: {ex.Message}",
-                ex);
+                ex,
+                journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
         }
 
         long expectedSeq = 1;
@@ -5742,21 +5828,25 @@ internal static class UploadRecoveryJournal
             }
             catch (Exception ex)
             {
-                string corruptWal = $"{wp}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
-                try { File.Copy(wp, corruptWal, overwrite: true); } catch { }
+                var (cOk, cPath, cNote) = TryCreateDiagnosticCorruptCopy(wp);
                 throw new NonRetryableTransferException(
                     SafeUploadOutcome.RecoveryRequired,
-                    $"復旧ジャーナルWAL({wp})が破損しているため安全停止しました。\n退避先: {corruptWal}",
-                    ex);
+                    $"復旧ジャーナルWAL({wp})が破損しているため安全停止しました。\n{cNote}",
+                    ex,
+                    journalFailureKind: JournalLoadFailureKind.WalParseError,
+                    diagnosticBackupPath: cPath,
+                    diagnosticBackupSucceeded: cOk);
             }
 
             if (rec == null || string.IsNullOrWhiteSpace(rec.Id) || string.IsNullOrWhiteSpace(rec.H))
             {
-                string corruptWal = $"{wp}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
-                try { File.Copy(wp, corruptWal, overwrite: true); } catch { }
+                var (cOk, cPath, cNote) = TryCreateDiagnosticCorruptCopy(wp);
                 throw new NonRetryableTransferException(
                     SafeUploadOutcome.RecoveryRequired,
-                    $"復旧ジャーナルWAL({wp})に不正なレコードが含まれているため安全停止しました。\n退避先: {corruptWal}");
+                    $"復旧ジャーナルWAL({wp})に不正なレコードが含まれているため安全停止しました。\n{cNote}",
+                    journalFailureKind: JournalLoadFailureKind.WalParseError,
+                    diagnosticBackupPath: cPath,
+                    diagnosticBackupSucceeded: cOk);
             }
 
             if (rec.G < primaryDoc.Generation)
@@ -5765,7 +5855,8 @@ internal static class UploadRecoveryJournal
                 {
                     throw new NonRetryableTransferException(
                         SafeUploadOutcome.RecoveryRequired,
-                        $"復旧ジャーナルWAL({wp})に世代混在が検出されたため安全停止しました。");
+                        $"復旧ジャーナルWAL({wp})に世代混在が検出されたため安全停止しました。",
+                        journalFailureKind: JournalLoadFailureKind.GenerationMismatch);
                 }
                 sawOlderGenOnly = true;
                 continue;
@@ -5774,13 +5865,15 @@ internal static class UploadRecoveryJournal
             {
                 throw new NonRetryableTransferException(
                     SafeUploadOutcome.RecoveryRequired,
-                    $"復旧ジャーナルWAL({wp})の世代({rec.G})がベース世代({primaryDoc.Generation})より新しいため、ベース巻き戻りの可能性を検知して安全停止しました。");
+                    $"復旧ジャーナルWAL({wp})の世代({rec.G})がベース世代({primaryDoc.Generation})より新しいため、ベース巻き戻りの可能性を検知して安全停止しました。",
+                    journalFailureKind: JournalLoadFailureKind.GenerationMismatch);
             }
             if (sawOlderGenOnly)
             {
                 throw new NonRetryableTransferException(
                     SafeUploadOutcome.RecoveryRequired,
-                    $"復旧ジャーナルWAL({wp})に旧世代と現世代の混在が検出されたため安全停止しました。");
+                    $"復旧ジャーナルWAL({wp})に旧世代と現世代の混在が検出されたため安全停止しました。",
+                    journalFailureKind: JournalLoadFailureKind.GenerationMismatch);
             }
 
             sawCurrentGen = true;
@@ -5788,11 +5881,13 @@ internal static class UploadRecoveryJournal
                 !string.Equals(rec.PrevH, expectedPrevH, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(rec.H, ComputeWalRecordHash(rec), StringComparison.OrdinalIgnoreCase))
             {
-                string corruptWal = $"{wp}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
-                try { File.Copy(wp, corruptWal, overwrite: true); } catch { }
+                var (cOk, cPath, cNote) = TryCreateDiagnosticCorruptCopy(wp);
                 throw new NonRetryableTransferException(
                     SafeUploadOutcome.RecoveryRequired,
-                    $"復旧ジャーナルWAL({wp})のハッシュチェーンまたは連番不整合（改ざん・途中欠落）を検知したため安全停止しました。\n退避先: {corruptWal}");
+                    $"復旧ジャーナルWAL({wp})のハッシュチェーンまたは連番不整合（改ざん・途中欠落）を検知したため安全停止しました。\n{cNote}",
+                    journalFailureKind: JournalLoadFailureKind.WalIntegrityMismatch,
+                    diagnosticBackupPath: cPath,
+                    diagnosticBackupSucceeded: cOk);
             }
 
             if (string.Equals(rec.Op, "D", StringComparison.Ordinal))
@@ -5801,7 +5896,6 @@ internal static class UploadRecoveryJournal
             }
             else if (string.Equals(rec.Op, "U", StringComparison.Ordinal) && rec.Entry != null)
             {
-                // v2.3.5: 現行 Schema 8 の WAL 再生でも TryParseJournalFile と同一の Enum 検証・null 正規化を徹底
                 if (!Enum.IsDefined(typeof(UploadJournalState), rec.Entry.State) ||
                     !Enum.IsDefined(typeof(LocalBackupRequirement), rec.Entry.LocalBackupRequirement) ||
                     !Enum.IsDefined(typeof(UnknownCauseKind), rec.Entry.LastUnknownCause) ||
@@ -5810,12 +5904,15 @@ internal static class UploadRecoveryJournal
                     (rec.Entry.PriorStateBeforeManualReview.HasValue && !Enum.IsDefined(typeof(UploadJournalState), rec.Entry.PriorStateBeforeManualReview.Value)) ||
                     !Enum.IsDefined(typeof(PreservationTransactionPhase), rec.Entry.PreservationPhase))
                 {
-                    string corruptWal = $"{wp}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
-                    try { File.Copy(wp, corruptWal, overwrite: true); } catch { }
+                    var (cOk, cPath, cNote) = TryCreateDiagnosticCorruptCopy(wp);
                     throw new NonRetryableTransferException(
                         SafeUploadOutcome.RecoveryRequired,
-                        $"復旧ジャーナルWAL({wp})に不正な状態値が含まれているため安全停止しました。\n退避先: {corruptWal}");
+                        $"復旧ジャーナルWAL({wp})に不正な状態値が含まれているため安全停止しました。\n{cNote}",
+                        journalFailureKind: JournalLoadFailureKind.InvalidSchemaStructureOrEnum,
+                        diagnosticBackupPath: cPath,
+                        diagnosticBackupSucceeded: cOk);
                 }
+                rec.Entry.OriginJobId ??= "";
                 rec.Entry.StagedCurrentMainHistory ??= new List<string>();
                 rec.Entry.LocalBackupPath ??= "";
                 rec.Entry.LocalBackupSha256 ??= "";
@@ -5832,7 +5929,6 @@ internal static class UploadRecoveryJournal
                 rec.Entry.ExpectedNewSha256 ??= "";
                 rec.Entry.PriorPreservedEntryId ??= "";
                 rec.Entry.RetainedServerAuxiliaryPaths ??= new List<string>();
-
                 int idx = primaryDoc.Entries.FindIndex(x => string.Equals(x.Id, rec.Id, StringComparison.Ordinal));
                 if (idx >= 0) primaryDoc.Entries[idx] = rec.Entry;
                 else primaryDoc.Entries.Add(rec.Entry);
@@ -5841,7 +5937,8 @@ internal static class UploadRecoveryJournal
             {
                 throw new NonRetryableTransferException(
                     SafeUploadOutcome.RecoveryRequired,
-                    $"復旧ジャーナルWAL({wp})に未知の操作種別({rec.Op})が検出されたため安全停止しました。");
+                    $"復旧ジャーナルWAL({wp})に未知の操作種別({rec.Op})が検出されたため安全停止しました。",
+                    journalFailureKind: JournalLoadFailureKind.WalParseError);
             }
 
             expectedPrevH = rec.H;
@@ -5852,6 +5949,7 @@ internal static class UploadRecoveryJournal
         if (sawOlderGenOnly && !sawCurrentGen)
         {
             try { File.Delete(wp); } catch { }
+            _walAppendBlockedByStaleWalFile = File.Exists(wp);
             _walBaseGen = primaryDoc.Generation;
             _walSeq = 0;
             _walLineCount = 0;
@@ -5859,6 +5957,7 @@ internal static class UploadRecoveryJournal
             return;
         }
 
+        _walAppendBlockedByStaleWalFile = false;
         _walBaseGen = primaryDoc.Generation;
         _walSeq = expectedSeq - 1;
         _walLineCount = applied;
@@ -5869,10 +5968,23 @@ internal static class UploadRecoveryJournal
     {
         if (_activeBatchScopeDepth <= 0) return false;
         if (IsRiskyJournalEntry(entry)) return false;
-        bool hasRisky = ReferenceEquals(doc, _cachedDoc) && _cachedEntryIndices != null
-            ? _cachedRiskyEntryCount > 0
-            : doc.Entries.Any(IsRiskyJournalEntry);
-        if (hasRisky) return false;
+        // v2.7.23 (Performance): 既に主ファイルへ永続化済みの無関係な過去リスクエントリが存在しても、
+        // 今回変更する対象エントリ自体が非リスク状態であれば WAL 3.0 高速追記を維持する。
+        int existingIdx = FindEntryIndexFastUnlocked(doc, entryId);
+        if (existingIdx >= 0 && existingIdx < doc.Entries.Count && IsRiskyJournalEntry(doc.Entries[existingIdx]))
+            return false;
+
+        // v2.7.23 (R1): 旧世代 WAL が削除失敗により残存している間は、同一ファイルへ新世代レコードを絶対に追記させない。
+        if (_walAppendBlockedByStaleWalFile || (_walSeq == 0 && File.Exists(WalPath)))
+        {
+            try { if (File.Exists(WalPath)) File.Delete(WalPath); } catch { }
+            if (File.Exists(WalPath))
+            {
+                _walAppendBlockedByStaleWalFile = true;
+                return false;
+            }
+            _walAppendBlockedByStaleWalFile = false;
+        }
 
         int threshold = ResolveEffectiveWalCompactionThreshold(doc.Entries.Count);
         if (_walLineCount + 1 >= threshold) return false;
@@ -5983,7 +6095,8 @@ internal static class UploadRecoveryJournal
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
                 $"復旧ジャーナルWAL({wp})の追記に失敗しました（データ保護のため操作を中止します）: {ex.Message}",
-                ex);
+                ex,
+                journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
         }
         }
         finally
@@ -5999,7 +6112,7 @@ internal static class UploadRecoveryJournal
         return true;
     }
 
-    private static void SaveDocumentStrictUnlocked(UploadJournalDocument doc, bool forceCompactWal = false)
+    private static void SaveDocumentStrictUnlocked(UploadJournalDocument doc, bool forceCompactWal = false, bool isMigration = false)
     {
         string dir = EffectiveDirectory;
         if (!string.IsNullOrEmpty(dir) &&
@@ -6012,8 +6125,9 @@ internal static class UploadRecoveryJournal
 
         bool inBatch = _activeBatchScopeDepth > 0;
         bool hasRiskyState = doc.Entries.Any(IsRiskyJournalEntry);
+        bool durableFlush = isMigration || !inBatch || forceCompactWal;
 
-        if (!inBatch || !_batchBackupSeeded || hasRiskyState)
+        if (!inBatch || !_batchBackupSeeded || isMigration)
         {
             if (PathExistsOrThrowIfInaccessible(JournalPath) && TryParseJournalFile(JournalPath, out _) != JournalParseKind.Invalid)
             {
@@ -6036,7 +6150,7 @@ internal static class UploadRecoveryJournal
             using (var jfs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 jfs.Write(jsonBytes, 0, jsonBytes.Length);
-                jfs.Flush(flushToDisk: true);
+                if (durableFlush) jfs.Flush(flushToDisk: true);
             }
             PlatformServices.AppDataPaths.EnsureSecureFile(tmp);
             File.Move(tmp, JournalPath, overwrite: true);
@@ -6056,25 +6170,31 @@ internal static class UploadRecoveryJournal
                 journalFailureKind: JournalLoadFailureKind.IoOrPermissionError);
         }
 
-        // v2.7.20: 世代サイドカーを旧 WAL 削除より先に原子更新し、WAL 削除直前の強制終了でも
-        // 次回起動時に新世代主ファイル＋旧世代 WAL として整合復帰できるようにする。
-        if (inBatch && !hasRiskyState && !forceCompactWal)
+        if (inBatch && !hasRiskyState && !forceCompactWal && !isMigration)
         {
             _batchSidecarPending = true;
             if (doc.Generation > _batchHighestPersistedGen) _batchHighestPersistedGen = doc.Generation;
         }
         else
         {
-            WriteGenerationSidecarAtomic(doc.Generation);
+            WriteGenerationSidecarAtomic(doc.Generation, durableFlushToDisk: durableFlush);
             _batchSidecarPending = false;
             if (doc.Generation > _batchHighestPersistedGen) _batchHighestPersistedGen = doc.Generation;
         }
 
+        // v2.7.23 (R1): 旧 WAL の削除に失敗してファイルが残存した場合は _walAppendBlockedByStaleWalFile = true とし、
+        // 残存する旧 WAL へ新世代レコードが追記されて世代混在を自己生成する経路を完全遮断する。
         bool hadWal = _walLineCount > 0 || File.Exists(WalPath);
         if (hadWal || forceCompactWal)
         {
             try { if (File.Exists(WalPath)) File.Delete(WalPath); } catch { }
-            if (hadWal) Interlocked.Increment(ref _walCompactionCount);
+            bool walStillExists = File.Exists(WalPath);
+            _walAppendBlockedByStaleWalFile = walStillExists;
+            if (hadWal && !walStillExists) Interlocked.Increment(ref _walCompactionCount);
+        }
+        else
+        {
+            _walAppendBlockedByStaleWalFile = File.Exists(WalPath);
         }
         _walBaseGen = doc.Generation;
         _walSeq = 0;
