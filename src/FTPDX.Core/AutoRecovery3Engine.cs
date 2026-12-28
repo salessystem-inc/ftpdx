@@ -7,7 +7,7 @@ using System.Threading;
 namespace FTPDX;
 
 /// <summary>
-/// v2.7.11 (§10): ブックマーク単位で設定可能なアップロード転送方式。
+/// v2.7.12 (§10): ブックマーク単位で設定可能なアップロード転送方式。
 /// ・StandardSafe (既定): 安全な二段階切替＋Auto-Recovery 3.0 による高速自動復帰。
 /// ・StrictSafe: 厳格な変更管理・承認・詳細検証を優先。
 /// ・DirectOverwriteFast (任意・既定 OFF): TEMP/OLD 二段階退避を省略して直接上書き転送する速度優先モード。
@@ -21,7 +21,7 @@ public enum UploadTransferMode
 }
 
 /// <summary>
-/// v2.7.11 (§6): 接続時および再アップロード時の復旧候補優先度。
+/// v2.7.12 (§6): 接続時および再アップロード時の復旧候補優先度。
 /// </summary>
 public enum AutoRecoveryPriorityTier
 {
@@ -56,7 +56,7 @@ public sealed record AutoRecovery3BackgroundProgress(
 }
 
 /// <summary>
-/// v2.7.11 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
+/// v2.7.12 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
 /// </summary>
 public sealed record AutoRecovery3DiagnosticsSnapshot(
     string AppVersion,
@@ -161,11 +161,11 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
 }
 
 /// <summary>
-/// v2.7.11 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
+/// v2.7.12 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
 /// </summary>
 public sealed class AutoRecovery3SessionDiagnostics
 {
-    public const string CurrentAppVersion = "2.7.11";
+    public const string CurrentAppVersion = "2.7.12";
 
     private readonly string _protocol;
     private readonly ConcurrentDictionary<string, int> _ftpReplyCodes = new(StringComparer.Ordinal);
@@ -342,7 +342,7 @@ public sealed class AutoRecovery3SessionDiagnostics
 }
 
 /// <summary>
-/// v2.7.11 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
+/// v2.7.12 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
 /// 任意の直接上書きモード安全ゲートを一元管理する静的ヘルパー。
 /// </summary>
 public static class AutoRecovery3Classifier
@@ -386,7 +386,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.7.11 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
+    /// v2.7.12 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
     /// MAIN=NotFound かつ管理 OLD (.ftpdxold) のみ残存し、サイズ一致・バックアップ不要・期待ハッシュ未記録のため
     /// 従来の厳格ハッシュ必須条件で永久停止していた復旧候補を安全に OLD->MAIN 復元できるか判定する。
     /// ・SizeOrContentMismatch / ThirdPartyConcurrentModification / UnspecifiedLegacy / Strict モード /
@@ -415,7 +415,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.7.11 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
+    /// v2.7.12 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
     /// 既定 OFF であり、StrictConfirm・ReadOnly・サーバー退避有効・必須バックアップ不備・未解決復旧ジャーナル存在時は強制ブロックする。
     /// </summary>
     public static AutoRecovery3DirectOverwriteDecision EvaluateDirectOverwriteFast(
@@ -450,7 +450,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.7.11 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
+    /// v2.7.12 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
     /// ・グローバルが Strict、またはブックマークが StrictSafe の場合は常に AutoRecoveryMode.Strict を適用する。
     /// ・StandardSafe / DirectOverwriteFast でグローバルが Standard の場合は AutoRecoveryMode.Standard を維持する。
     /// </summary>
@@ -465,7 +465,7 @@ public static class AutoRecovery3Classifier
 }
 
 /// <summary>
-/// v2.7.11 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
+/// v2.7.12 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
 /// </summary>
 public enum AutoRecovery3EntryDisposition
 {
@@ -481,7 +481,7 @@ public enum AutoRecovery3EntryDisposition
 }
 
 /// <summary>
-/// v2.7.11 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
+/// v2.7.12 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
 /// </summary>
 public sealed record AutoRecovery3BatchBreakdown(
     int TotalTargetCandidates,
@@ -504,7 +504,7 @@ public sealed record AutoRecovery3BatchBreakdown(
         ConnectFailedUnprocessedCount;
 
     /// <summary>
-    /// v2.7.11 (P2-03): 接続先スコープ内の全未解決エントリ母集団（内訳合計と常に完全一致する唯一の基準）。
+    /// v2.7.12 (P2-03): 接続先スコープ内の全未解決エントリ母集団（内訳合計と常に完全一致する唯一の基準）。
     /// 未評価 (UnprocessedCount) と評価済み一時保留 (TransientReverifyPendingCount) を厳格に分離する。
     /// </summary>
     public int TotalPendingEntries =>
@@ -519,7 +519,7 @@ public sealed record AutoRecovery3BatchBreakdown(
         PreservationProtectedCount;
 
     /// <summary>
-    /// v2.7.11 (P2-03): 未解決総件数 (自動再検証可能 + 手動確認待ち + 他プロセス処理中 + 保全保護中)。
+    /// v2.7.12 (P2-03): 未解決総件数 (自動再検証可能 + 手動確認待ち + 他プロセス処理中 + 保全保護中)。
     /// TotalPendingEntries - AutoResolvedCount と常に一致する。
     /// </summary>
     public int TotalUnresolvedCount =>
@@ -548,7 +548,7 @@ public sealed record AutoRecovery3BatchBreakdown(
 }
 
 /// <summary>
-/// v2.7.11 (P2-03): dispositions を唯一の状態管理元として維持しつつ、
+/// v2.7.12 (P2-03): dispositions を唯一の状態管理元として維持しつつ、
 /// 状態遷移ごとの O(1) 差分更新により 10,000〜100,000 件規模でも全体計算量 O(n) で
 /// 進捗スナップショットを生成する集計トラッカー。
 /// ・Unprocessed (未評価) と TransientReverifyPending (評価済み再検証待ち) を厳格に区別する。
@@ -681,7 +681,7 @@ public sealed class AutoRecovery3DispositionTracker
 }
 
 /// <summary>
-/// v2.7.11 (P1-01): ジョブ単位のアップロード送信元証明状態（試行回数ではなく実際のデータ送信実績に基づく）。
+/// v2.7.12 (P1-01): ジョブ単位のアップロード送信元証明状態（試行回数ではなく実際のデータ送信実績に基づく）。
 /// </summary>
 public enum UploadSourceProofState
 {
@@ -692,7 +692,7 @@ public enum UploadSourceProofState
 }
 
 /// <summary>
-/// v2.7.11 (P1-01): 複数回の内部リトライおよび Auto-Turbo ワーカー再配分 (RequeueJob) をまたいで
+/// v2.7.12 (P1-01): 複数回の内部リトライおよび Auto-Turbo ワーカー再配分 (RequeueJob) をまたいで
 /// 送信元の初期同一性情報と実データ送信証明状態を単調保持するジョブ単位ステートマシン。
 /// 一度確定した送信元証明情報 (FullHashProven / PartialTransmittedUnproven / SourceMutationDetected) は
 /// 後続試行の結果で無条件に上書きしない。
@@ -763,7 +763,7 @@ public sealed class UploadJobSourceIdentityState
     }
 
     /// <summary>
-    /// v2.7.11 (P1-01): 失敗・安全停止・キャンセル・ワーカー異常終了の各境界で
+    /// v2.7.12 (P1-01): 失敗・安全停止・キャンセル・ワーカー異常終了の各境界で
     /// FailedTransferItem へ安全に引き継ぐ送信元証明スナップショットを生成する。
     /// ・確定済み SHA-256 は安全停止・内容変更検知・キャンセル後も消去せず保持する。
     /// ・部分転送済みかつ完全ハッシュ未取得の場合は Identity=null, ProofState=PartialTransmittedUnproven を返し、
@@ -807,7 +807,7 @@ public sealed class UploadJobSourceIdentityState
 }
 
 /// <summary>
-/// v2.7.11 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
+/// v2.7.12 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
 /// 失敗ファイル再送・ダウンロード）間のパス単位排他制御およびセッション分離を管理するコーディネータ。
 /// ・競合しない別パスの通常転送はバックグラウンド復旧の完了を待たずに即座に進行可能。
 /// ・バックグラウンド復旧が現在 claim 中の同一パスに対してのみ、2秒で打ち切らず解放完了まで安全待機する。
@@ -1004,7 +1004,7 @@ public sealed class AutoRecovery3BackgroundCoordinator
 
 
 /// <summary>
-/// v2.7.11 (P1-01): ファイル単位・ワーカー単位の無進捗監視および工程別タイムアウト管理用ステージ種別。
+/// v2.7.12 (P1-01): ファイル単位・ワーカー単位の無進捗監視および工程別タイムアウト管理用ステージ種別。
 /// </summary>
 public enum TransferStageKind
 {
@@ -1056,7 +1056,7 @@ public sealed record TransferHeartbeatSnapshot(
 }
 
 /// <summary>
-/// v2.7.11 (P1-01): 転送中の長時間沈黙（6分無出力等）を根絶するための工程監視・5秒ハートビート・
+/// v2.7.12 (P1-01): 転送中の長時間沈黙（6分無出力等）を根絶するための工程監視・5秒ハートビート・
 /// 工程全体タイムアウト予算算出エンジン。正常転送ホットパスではロックフリー辞書更新のみで極低オーバーヘッドを維持する。
 /// </summary>
 public sealed class TransferStageWatchdog
@@ -1243,7 +1243,7 @@ public sealed class TransferStageWatchdog
 
 
 /// <summary>
-/// v2.7.11 (P2-04): StandardSafe におけるサーバーの安全な直接置換リネーム能力 (RNFR temp -> RNTO main) の状態。
+/// v2.7.12 (P2-04): StandardSafe におけるサーバーの安全な直接置換リネーム能力 (RNFR temp -> RNTO main) の状態。
 /// 一時通信障害では能力状態を ConfirmedUnsupported へ誤遷移させない。
 /// </summary>
 public enum DirectOverwriteRenameCapabilityState
@@ -1254,7 +1254,7 @@ public enum DirectOverwriteRenameCapabilityState
 }
 
 /// <summary>
-/// v2.7.11 (P2-04): サーバー／接続セッション単位で直接置換能力を Single-Flight で 1 回だけ判定し共有するキャッシュ。
+/// v2.7.12 (P2-04): サーバー／接続セッション単位で直接置換能力を Single-Flight で 1 回だけ判定し共有するキャッシュ。
 /// 利用者ファイルではなく管理用一時ファイルペアでのみ能力確認を行い、一時通信障害では未確認 (Unknown) を維持する。
 /// </summary>
 public sealed class DirectOverwriteCapabilityCache
@@ -1323,7 +1323,7 @@ public sealed class DirectOverwriteCapabilityCache
     }
 
     /// <summary>
-    /// v2.7.11 (P2-02): Single-Flight で 1 回のプローブ結果を ConfirmedSupported / ConfirmedUnsupported / Unknown
+    /// v2.7.12 (P2-02): Single-Flight で 1 回のプローブ結果を ConfirmedSupported / ConfirmedUnsupported / Unknown
     /// のいずれであっても待機中ワーカー全員で共有し、Unknown 時はクールダウン期間を設けて反復プローブを防止する。
     /// 接続世代 (connectionGeneration) が変わると自動的に再判定される。認証／セキュリティ例外は握りつぶさず伝播する。
     /// </summary>
@@ -1387,7 +1387,7 @@ public sealed class DirectOverwriteCapabilityCache
 }
 
 /// <summary>
-/// v2.7.11 (P2-02): 非協調的キャンセルにより切り離された旧通信タスクがまだバックグラウンドで完了待ちの間、
+/// v2.7.12 (P2-02): 非協調的キャンセルにより切り離された旧通信タスクがまだバックグラウンドで完了待ちの間、
 /// 同一リモートパスへの重複変更操作を排他遮断しつつ、他の非競合パスの転送を妨げないガード。
 /// </summary>
 public sealed class InFlightPathOperationGuard
@@ -1437,7 +1437,7 @@ public sealed class InFlightPathOperationGuard
 }
 
 /// <summary>
-/// v2.7.11 (P2-02): 通信ライブラリが CancellationToken に応答しない場合でも、
+/// v2.7.12 (P2-02): 通信ライブラリが CancellationToken に応答しない場合でも、
 /// 工程全体タイムアウト予算を超過した時点で確実にワーカーを解放し、実際の未完了タスク (PendingTask) を返す実行ヘルパー。
 /// </summary>
 public static class BoundedStageTimeoutExecutor
@@ -1508,5 +1508,80 @@ public static class BoundedStageTimeoutExecutor
             Value: default,
             Exception: new TimeoutException($"工程が上限時間 ({stageTimeout.Value.TotalSeconds:0.0}s) 内に応答しなかったため接続を隔離しました。"),
             PendingTask: opTask);
+    }
+}
+
+/// <summary>
+/// v2.7.12 (R7 / T24): GUI ログキューの各項目に投入時刻を付与し、最古未表示ログの実滞留時間を
+/// バッチ単位で正確に計測する本番トラッカー（未計測 null と実測 0 秒を厳密区別）。
+/// </summary>
+public sealed class UiLogFlushLagTracker
+{
+    private readonly ConcurrentQueue<(long EnqueuedUtcTicks, string Text)> _queue = new();
+    private readonly Func<DateTime> _utcNow;
+    private long _lastEnqueueUtcTicks;
+    private long _lastFlushUtcTicks;
+    private long _maxLagTicks;
+    private int _measured;
+
+    public UiLogFlushLagTracker(Func<DateTime>? utcNowProvider = null)
+    {
+        _utcNow = utcNowProvider ?? (() => DateTime.UtcNow);
+    }
+
+    public bool IsEmpty => _queue.IsEmpty;
+    public int Count => _queue.Count;
+    public TimeSpan MaxObservedLag => TimeSpan.FromTicks(Volatile.Read(ref _maxLagTicks));
+    public bool IsMeasured => Volatile.Read(ref _measured) != 0;
+
+    public void ResetBatch()
+    {
+        Interlocked.Exchange(ref _maxLagTicks, 0);
+        Interlocked.Exchange(ref _measured, 0);
+    }
+
+    public void Enqueue(string formattedLine)
+    {
+        long nowTicks = _utcNow().Ticks;
+        Interlocked.Exchange(ref _lastEnqueueUtcTicks, nowTicks);
+        _queue.Enqueue((nowTicks, formattedLine));
+    }
+
+    public int Drain(int maxItems, Action<string> appendLine)
+    {
+        if (_queue.IsEmpty) return 0;
+        long nowTicks = _utcNow().Ticks;
+        Interlocked.Exchange(ref _lastFlushUtcTicks, nowTicks);
+        int drained = 0;
+        while ((maxItems <= 0 || drained < maxItems) && _queue.TryDequeue(out var item))
+        {
+            RecordItemLag(nowTicks - item.EnqueuedUtcTicks);
+            appendLine(item.Text);
+            drained++;
+        }
+        return drained;
+    }
+
+    public TimeSpan? CaptureMaxFlushLag()
+    {
+        long nowTicks = _utcNow().Ticks;
+        if (_queue.TryPeek(out var oldest))
+        {
+            RecordItemLag(nowTicks - oldest.EnqueuedUtcTicks);
+        }
+        return Volatile.Read(ref _measured) != 0
+            ? TimeSpan.FromTicks(Volatile.Read(ref _maxLagTicks))
+            : null;
+    }
+
+    private void RecordItemLag(long lagTicks)
+    {
+        if (lagTicks < 0) lagTicks = 0;
+        Interlocked.Exchange(ref _measured, 1);
+        long prevMax;
+        while (lagTicks > (prevMax = Volatile.Read(ref _maxLagTicks)))
+        {
+            if (Interlocked.CompareExchange(ref _maxLagTicks, lagTicks, prevMax) == prevMax) break;
+        }
     }
 }

@@ -2092,4 +2092,40 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         Assert.Empty(cache);
         Assert.True(batchClears >= 1);
     }
+
+    [Fact]
+    public void V2712_R7_T24_UiLogFlushLagTracker_MeasuresOldestUnflushedLogAcrossUiStall_DistinguishesUnmeasuredNullAndResetsPerBatch()
+    {
+        DateTime fakeNow = new(2026, 12, 28, 12, 0, 0, DateTimeKind.Utc);
+        var tracker = new UiLogFlushLagTracker(() => fakeNow);
+
+        Assert.Null(tracker.CaptureMaxFlushLag());
+
+        for (int sec = 0; sec <= 55; sec += 5)
+        {
+            fakeNow = new DateTime(2026, 12, 28, 12, 0, 0, DateTimeKind.Utc).AddSeconds(sec);
+            tracker.Enqueue($"[12:00:{sec:D2}] Heartbeat {sec}s");
+        }
+
+        fakeNow = new DateTime(2026, 12, 28, 12, 1, 0, DateTimeKind.Utc);
+        var lagBeforeFlush = tracker.CaptureMaxFlushLag();
+        Assert.NotNull(lagBeforeFlush);
+        Assert.InRange(lagBeforeFlush!.Value.TotalSeconds, 59.9, 60.1);
+
+        var rendered = new List<string>();
+        int drained = tracker.Drain(500, rendered.Add);
+        Assert.Equal(12, drained);
+        Assert.Equal(12, rendered.Count);
+        var lagAfterFlush = tracker.CaptureMaxFlushLag();
+        Assert.NotNull(lagAfterFlush);
+        Assert.InRange(lagAfterFlush!.Value.TotalSeconds, 59.9, 60.1);
+
+        tracker.ResetBatch();
+        Assert.Null(tracker.CaptureMaxFlushLag());
+        tracker.Enqueue("[12:01:00] Fresh batch start");
+        tracker.Drain(500, _ => { });
+        var freshZeroLag = tracker.CaptureMaxFlushLag();
+        Assert.NotNull(freshZeroLag);
+        Assert.Equal(0.0, freshZeroLag!.Value.TotalSeconds, 3);
+    }
 }

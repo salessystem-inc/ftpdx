@@ -1,3 +1,24 @@
+## [2.7.12] - 2026-12-28
+
+### Resolve All 7 Issues From v2.7.11 Deep Review (R1–R4 P1×4, R5–R7 P2×3) & Expand Integration Tests
+- **R1 (P1) Propagate Freshness Requirement (`allowSharedParentListing: false`) Through Atomic Probe & All Fallbacks (`RemoteStorageClients.cs` / `FtpTransferEngine.cs`)**:
+  - Added `allowSharedParentListing` overload to `IRemoteStorageClient.ProbeRemoteFileMetadataAtomicAsync` and `FtpRemoteStorageClient`, enforcing fresh live checks across `ProbeMainMetadataAtomicAsync`, `CheckTempExistsAsync`, `VerifyOrRebackupBeforeOverwriteAsync`, `ReadLiveOverwriteMetadataAsync`, `ConfirmOverwriteIfExistsAsync(allowBatchCache: false)`, and `CheckRemoteFileExistsThreeStateAsync`.
+  - Rejected stale coalesced / `StaleGeneration` listings in `FtpRemoteStorageClient.CheckFileExistsThreeStateAsync` instead of returning stale snapshots to callers.
+- **R2 (P1) Align TEMP Resume Final MAIN Verification Order With Two-Stage Swap (`FtpTransferEngine.cs`)**:
+  - Reordered `OldStagedConfirmed` TEMP resume to verify TEMP existence & size and required PC backup/preservation integrity *first*, then perform a fresh MAIN check immediately before `RenameAsync`, protecting third-party file D created during TEMP checks (`ManualReviewRequired`, `RNTO = 0`).
+- **R3 (P1) Unify Post-Publish OLD Retention, Linked Preservation & Required PC Backup Handling (`FtpTransferEngine.cs`)**:
+  - Enforced `RetainOnServerWhenNonAtomic` (zero `DELE`, records `RetainedServerAuxiliaryPaths`), `VerifiedCleanupForManagedAux` (blocks deletion on same-size different-content OLD), server archive + required PC backup re-acquisition/protection, and `TryWritePreservationOutcomeRecordStrict` before `RemoveStrict`.
+- **R4 (P1) Immediate Client Quarantine & Revocation (`FtpTransferEngine.cs`)**:
+  - Detached and quarantined hung clients immediately via `QuarantineClientImmediately` and blocked post-quarantine calls through `IsCurrentActiveClientQuarantined()` across capability-probe continuation, catch-block `IsMainConfirmedPresentAsync`, `TryDeleteTempWithReconnectAsync`, and `TryRollbackOldAsync`.
+- **R5 (P2) Single Shared Total Deadline Across Entire Capability Probe (`FtpTransferEngine.cs`)**:
+  - Bounded `STOR A`, `STOR B`, `Rename`, and cleanup under one shared deadline with `BoundedStageTimeoutExecutor`, sharing `Unknown` across concurrent workers, preventing parallel `DELE` on hung clients, and recording leftover remote temp paths in `_pendingCapabilityProbeCleanupPaths`.
+- **R6 (P2) Transfer Upload Byte Credit Only Right Before Real New STOR (`FtpTransferEngine.cs`)**:
+  - Preserved upload `jobReportedStreamBytes` across verify-only internal retries (rolling back only right before a real new `UploadFileAtomicSafeAsync`) and added terminal credit settlement for deferred expirations and unfinished canceled jobs.
+- **R7 (P2) Separate Observer Attachment From Live Connection Counting & Extract `UiLogFlushLagTracker` (`FtpTransferEngine.cs` / `AutoRecovery3Engine.cs` / `MainForm.cs`)**:
+  - Added `markConnected: false` to `AttachClientDiagnostics` for pre-connect fresh probes so failed connects never leak into live connection counts, moved normal worker decrement to post-`DisposeAsync`, and consolidated WinForms oldest-item log lag tracking into `UiLogFlushLagTracker`.
+- **CI, Docs & Tests (979 -> 985 Core Tests, 46 -> 47 Windows Tests)**:
+  - Added `allowOverwriteRename` mode to `StartLoopbackFtpServer`, 6 Core integration tests for R1–R7, 1 Windows `UiLogFlushLagTracker` test (T24), TRX artifact upload in `build-and-release.yml`, and updated the outdated `809 tests` wording in `README.en.md`.
+
 ## [2.7.11] - 2026-12-28
 
 ### Fix Test Preconditions in 2 Core Tests (979 Core Tests Full Pass, Production Code Unchanged)

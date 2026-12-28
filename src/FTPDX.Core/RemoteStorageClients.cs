@@ -515,13 +515,21 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     void AttachWireCommandDetailObserver(Action<string, int, TimeSpan>? onWireCommandDetail) { }
     void AttachWireCommandObservationObserver(Action<WireCommandObservation>? onWireCommandObservation) { }
     void AttachAutoCommand2Context(AutoCommand2SessionContext? context) { }
-    async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
+    Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
         string remotePath,
         bool isManagedInternalTempFile,
         bool parentDirGuaranteedAccessible,
         CancellationToken ct)
+        => ProbeRemoteFileMetadataAtomicAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, allowSharedParentListing: true, ct);
+
+    async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
+        string remotePath,
+        bool isManagedInternalTempFile,
+        bool parentDirGuaranteedAccessible,
+        bool allowSharedParentListing,
+        CancellationToken ct)
     {
-        var ex = await CheckFileExistsThreeStateAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, ct).ConfigureAwait(false);
+        var ex = await CheckFileExistsThreeStateAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, allowSharedParentListing, ct).ConfigureAwait(false);
         if (ex != RemoteFileExistence.Exists)
         {
             return new RemoteFileMetadataProbe(ex, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
@@ -3202,12 +3210,17 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                         },
                         tok).ConfigureAwait(false);
                     if (wasCoalesced) ac2.RecordCoalescedQuery();
-                    if (isStillFresh)
+                    if (!isStillFresh)
                     {
-                        ac2.MetadataCache.TryStoreDirectoryListingWithOutcome(
-                            ac2.Scope, normParent, listed.Items, listed.HasDotVisibility,
-                            fromStructuredListing: listed.HasDotVisibility, wasCreatedByBatch: false, directoryExists: true,
-                            expectedToken: preTok);
+                        return null;
+                    }
+                    var storeOutcome = ac2.MetadataCache.TryStoreDirectoryListingWithOutcome(
+                        ac2.Scope, normParent, listed.Items, listed.HasDotVisibility,
+                        fromStructuredListing: listed.HasDotVisibility, wasCreatedByBatch: false, directoryExists: true,
+                        expectedToken: preTok);
+                    if (storeOutcome == MetadataCacheStoreOutcome.StaleGeneration)
+                    {
+                        return null;
                     }
                     return ((FtpListItem[] Items, bool HasDotVisibility)?)(listed.Items, listed.HasDotVisibility);
                 };
@@ -3233,10 +3246,18 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public Task<RemoteFileExistence> CheckItemExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct)
         => FtpTransferEngine.CheckRemoteItemExistsThreeStateFtpAsync(InnerClient, remotePath, ct, isManagedInternalTempFile);
 
+    public Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
+        string remotePath,
+        bool isManagedInternalTempFile,
+        bool parentDirGuaranteedAccessible,
+        CancellationToken ct)
+        => ProbeRemoteFileMetadataAtomicAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, allowSharedParentListing: true, ct);
+
     public async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
         string remotePath,
         bool isManagedInternalTempFile,
         bool parentDirGuaranteedAccessible,
+        bool allowSharedParentListing,
         CancellationToken ct)
     {
         var ac2 = _autoCommand2Ctx;
@@ -3303,7 +3324,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             }
         }
 
-        var ex = await CheckFileExistsThreeStateAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, ct).ConfigureAwait(false);
+        var ex = await CheckFileExistsThreeStateAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, allowSharedParentListing, ct).ConfigureAwait(false);
         if (ex != RemoteFileExistence.Exists)
         {
             return new RemoteFileMetadataProbe(ex, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);

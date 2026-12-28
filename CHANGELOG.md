@@ -1,3 +1,27 @@
+## [2.7.12] - 2026-12-28
+
+### v2.7.11 徹底レビュー全 7 件（R1〜R4 P1×4・R5〜R7 P2×3）修正＆受入結合テスト拡充
+- **R1 (P1) 最終確認の鮮度要件 (`allowSharedParentListing: false`) を全 API・フォールバックへ伝播 (`RemoteStorageClients.cs` / `FtpTransferEngine.cs`)**:
+  - `IRemoteStorageClient.ProbeRemoteFileMetadataAtomicAsync` および `FtpRemoteStorageClient.ProbeRemoteFileMetadataAtomicAsync` へ `allowSharedParentListing` オーバーロードを追加し、最終確認 (`ProbeMainMetadataAtomicAsync` / `CheckTempExistsAsync` / `VerifyOrRebackupBeforeOverwriteAsync` / `ReadLiveOverwriteMetadataAsync` / `ConfirmOverwriteIfExistsAsync(allowBatchCache: false)` / `CheckRemoteFileExistsThreeStateAsync`) で古い共有親一覧へ戻る経路を遮断。
+  - `FtpRemoteStorageClient.CheckFileExistsThreeStateAsync` の共有親一覧コールバックで `isStillFresh == false` または `MetadataCacheStoreOutcome.StaleGeneration` を検出した場合は古い結果を呼出元へ返さずライブ確認へフォールバック。
+- **R2 (P1) TEMP 再開時の最終 MAIN 確認順序を通常二段階切替と統一 (`FtpTransferEngine.cs`)**:
+  - `TryRecoverBlockingEntryForReuploadAsync` の `OldStagedConfirmed` TEMP 再開で「TEMP 存在・サイズ確認 → 必須 PC バックアップ／連携保全確認 → Rename 直前の最新 MAIN 不在確認 → Rename」の順へ是正。待機中に出現した第三者ファイル D を保護（`ManualReviewRequired`・`RNTO = 0`）。
+- **R3 (P1) TEMP 再開後の旧版保持・連携保全・必須 PC バックアップ・完了履歴を共通方針へ統一 (`FtpTransferEngine.cs`)**:
+  - `ReuploadLinked` の既定／明示保持方針 (`RetainOnServerWhenNonAtomic`) では管理用 OLD にも `DELE` を発行せず `RetainedServerAuxiliaryPaths` へ記録。`VerifiedCleanupForManagedAux` でも現在 OLD のサイズ＋SHA-256 が保全済み MAIN と一致しない限り削除禁止。
+  - サーバー旧版保存（`.bak` / 退避フォルダ）と必須 PC バックアップ併用時も消失・破損時の再取得または `ManualReviewRequired` 保護を適用し、`preservation_completion.json` 書込成功後にのみジャーナルを削除。
+- **R4 (P1) 隔離決定と同時の旧接続切り離し＆利用禁止 (`FtpTransferEngine.cs`)**:
+  - `ExecuteJobsAsync` で `QuarantineClientImmediately` を即時実行して `clientSlot` から所有移管し、`UploadFileAtomicSafeAsync` 内の `IsCurrentActiveClientQuarantined()` により、能力プローブ清掃タイムアウト後の本アップロード続行や `catch` ブロック内の `IsMainConfirmedPresentAsync`・`TryDeleteTempWithReconnectAsync`・`TryRollbackOldAsync` が隔離済み旧接続へ通信しないよう遮断。
+- **R5 (P2) 直接置換能力プローブ本体＋清掃の単一全体期限 (`FtpTransferEngine.cs`)**:
+  - `ProbeDirectOverwriteRenameCapabilityOnceAsync` で `STOR A`・`STOR B`・`Rename`・同期清掃の全工程を単一の全体予算（既定 6 秒）＋`BoundedStageTimeoutExecutor` で管理。非協調ハング時は `Unknown` を全待機ワーカーへ共有して旧接続を隔離し、同一接続での並走 `DELE` を禁止して残置管理一時ファイルを `_pendingCapabilityProbeCleanupPaths` へ追跡記録。
+- **R6 (P2) 遅延再入中の内部リトライでの架空再送量・速度水増し解消 (`FtpTransferEngine.cs`)**:
+  - アップロードの保持バイト (`jobReportedStreamBytes`) の振替を「新規 STOR 開始直前のみ」へ限定し、遅延再入中の確認・再接続の内部リトライで再送扱いへ誤振替される問題を解消。遅延再検証期限超過・途中キャンセル時の残クレジット精算も整備。
+- **R7 (P2) 接続失敗した fresh probe の同時接続数リーク解消＆UI ログ滞留トラッカー本番共通化 (`FtpTransferEngine.cs` / `AutoRecovery3Engine.cs` / `MainForm.cs`)**:
+  - `AttachClientDiagnostics(..., markConnected: false)` で観測装着と接続成功加算を分離し、fresh probe 接続失敗時の接続カウント残留を解消。通常ワーカー破棄も実 `DisposeAsync` 完了後に減算。
+  - `MainForm` の最古未表示ログ滞留計測を本番共通クラス `UiLogFlushLagTracker` へ集約。
+- **CI・ドキュメント・テスト拡充（Core 979 → 985 件、Windows 固有 46 → 47 件）**:
+  - `StartLoopbackFtpServer` へ `allowOverwriteRename` モードを追加し、R1〜R7 の結合テスト 6 件（Core）＋本番 `UiLogFlushLagTracker` テスト 1 件（Windows）を追加。
+  - `.github/workflows/build-and-release.yml` の Core テストジョブへ TRX 結果の Actions artifact 保存を追加。`README.en.md` の旧 `809 tests` 表記を更新。
+
 ## [2.7.11] - 2026-12-28
 
 ### 回帰テスト 2 件の前提条件修正（Core 979 件全合格対応・本番エンジン非変更）
