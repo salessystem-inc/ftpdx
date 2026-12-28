@@ -1,3 +1,10 @@
+## [2.7.18] - 2026-12-28
+
+### アイドル遅延再検証ドレイン経路での `onDeferredQueueCountChanged` 通知漏れ修正（全 3 OS Core 990 件安定合格）
+- **`src/FTPDX.Core/TransferPerformanceEngine.cs`**:
+  - `RunManagedWorkerPoolWithSlotAsync` のアイドルワーカー待機ドレインループ（L2203〜2235）において、遅延キュー内の項目が期限超過・昇格・キャンセル／認証停止で `deferredItems` から除去された際に `onDeferredQueueCountChanged` が未通知だった不具合を修正（本番 `liveDeferredQueueCount` の残留および macOS CI での `V275_P1_02` タイミング競合失敗を根本解消）。
+- v2.7.16〜v2.7.17 の F1〜F7 全修正（Core 990 件・Windows 47 件・Core/Windows TRX アーティファクト保存・Schema 13・保全マニフェスト Schema 3）はすべて維持。
+
 ## [2.7.17] - 2026-12-28
 
 ### `FtpTransferEngine.cs` ビルドエラー 2 箇所（CS0103 / CS0120）解消

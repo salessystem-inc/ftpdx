@@ -2200,10 +2200,12 @@ public sealed class AutoTurboConcurrencyController
                     List<(TJob Job, int Attempts)>? expiredBatch = null;
                     bool abortDeferredDrain = false;
                     bool promotedAndSpawned = false;
+                    int? deferredCountAfterIdleDrain = null;
                     lock (deferredLock)
                     {
                         if (deferredItems.Count > 0)
                         {
+                            int countBefore = deferredItems.Count;
                             DateTime nowUtc = nowUtcFn();
                             if (ct.IsCancellationRequested ||
                                 Volatile.Read(ref authFailedFlag) != 0 ||
@@ -2213,10 +2215,15 @@ public sealed class AutoTurboConcurrencyController
                                 deferredItems.Clear();
                                 deferredInQueueKeys.Clear();
                                 abortDeferredDrain = true;
+                                deferredCountAfterIdleDrain = 0;
                             }
                             else
                             {
                                 int promotedNow = PromoteDueDeferredLocked(nowUtc, out expiredBatch);
+                                if (deferredItems.Count != countBefore)
+                                {
+                                    deferredCountAfterIdleDrain = deferredItems.Count;
+                                }
                                 if (promotedNow > 0)
                                 {
                                     int spawnedDef = SpawnAdditionalLocked(1, isReplacement: false, initialBatch: false);
@@ -2232,6 +2239,10 @@ public sealed class AutoTurboConcurrencyController
                         }
                     }
 
+                    if (deferredCountAfterIdleDrain.HasValue)
+                    {
+                        onDeferredQueueCountChanged?.Invoke(deferredCountAfterIdleDrain.Value);
+                    }
                     NotifyExpiredDeferredItems(expiredBatch);
                     if (abortDeferredDrain) break;
                     if (promotedAndSpawned) continue;

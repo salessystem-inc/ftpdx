@@ -1,3 +1,10 @@
+## [2.7.18] - 2026-12-28
+
+### Fix Missing `onDeferredQueueCountChanged` Notification in Idle Deferred Drain Loop (990 Core Tests Stable Across All 3 OSes)
+- **`src/FTPDX.Core/TransferPerformanceEngine.cs`**:
+  - Fixed `RunManagedWorkerPoolWithSlotAsync` idle-worker deferred drain loop (L2203–2235) to invoke `onDeferredQueueCountChanged` whenever `deferredItems` count changes due to expiration, promotion, cancellation, or auth/security stop (eliminating stale `liveDeferredQueueCount` in production and the timing-dependent failure in `V275_P1_02` on macOS).
+- All v2.7.16–v2.7.17 F1–F7 fixes (990 Core tests, 47 Windows tests, Core & Windows TRX artifact uploads, Journal Schema 13, Manifest Schema 3) remain intact.
+
 ## [2.7.17] - 2026-12-28
 
 ### Fix 2 Build Errors (CS0103 / CS0120) in `FtpTransferEngine.cs`
