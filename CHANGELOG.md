@@ -1,3 +1,12 @@
+## [2.7.29] - 2026-12-28
+
+### `Schema13UpgradeCompatibilityTests.cs` ビルドエラー解消＆ `V2728_F3` 二段階ステージングモック整合（本番コード非変更）
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `using FluentFTP;` を追加し、`FtpStatus` 未解決（CS0103）を解消。
+  - `V2728_F2` の `JobLifecycleState` をネスト型名 `FtpTransferEngine.JobLifecycleState` へ修正（CS0246 / CS0103 / CS1503 解消）し、`UploadedStreamSha256Record` のコンストラクタ引数を実定義（`Sha256`, `LocalPath`, `RemotePath`, `SequenceId`, `IsComplete`, `HashedBytes`, `ExpectedLength`, `BytesRead`）へ整合（CS1739 解消）。
+  - `V2728_F3` のモックで二段階退避後の `CheckMainExistsAsync`（`stagedOld` 遷移）と `CountDownTimeoutLockService`（`OldCleanupPending` の `UpsertStrict` 成功直後の `ReleaseClaimStrict` のみをタイムアウトさせる）を正確に構成。
+- 本番コード（`src/`・`MainForm.cs`）・Schema 14・保全マニフェスト Schema 3 は v2.7.28 から非変更（`FTPDX.Core` は警告 0・エラー 0 でビルド通過済み）。
+
 ## [2.7.28] - 2026-12-28
 
 ### v2.7.27 徹底レビュー全 5 件（F1〜F5 P2×5）完全修正＆回帰テスト拡充

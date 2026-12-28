@@ -1,3 +1,12 @@
+## [2.7.29] - 2026-12-28
+
+### Fix Test Build Errors & `V2728_F3` Two-Stage Mock in `Schema13UpgradeCompatibilityTests.cs` (Production Code Unchanged)
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - Added `using FluentFTP;` (resolving CS0103 for `FtpStatus`).
+  - Qualified `FtpTransferEngine.JobLifecycleState` (resolving CS0246 / CS0103 / CS1503) and fixed `UploadedStreamSha256Record` constructor arguments to match its exact signature (resolving CS1739).
+  - Updated `V2728_F3` mock to track `stagedOld` across `RenameAsync`/`CheckMainExistsAsync` and use `CountDownTimeoutLockService` so `UpsertStrict(OldCleanupPending)` succeeds and only `ReleaseClaimStrict` in `finally` hits the injected lock timeout.
+- Production code (`src/`, `MainForm.cs`), Journal Schema 14, and Manifest Schema 3 remain unchanged from v2.7.28.
+
 ## [2.7.28] - 2026-12-28
 
 ### Resolve All 5 P2 Issues From v2.7.27 Deep Review (F1–F5) & Expand Regression Tests

@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using FluentFTP;
 using Xunit;
 
 namespace FTPDX.Core.Tests;
@@ -1000,6 +1001,25 @@ public sealed class Schema13UpgradeCompatibilityTests
             => null;
     }
 
+    private sealed class CountDownTimeoutLockService : ICrossProcessLock
+    {
+        private readonly ICrossProcessLock _inner;
+        private int _remainingAllowed;
+        public CountDownTimeoutLockService(ICrossProcessLock inner, int allowBeforeTimeout)
+        {
+            _inner = inner;
+            _remainingAllowed = allowBeforeTimeout;
+        }
+        public T ExecuteWithLock<T>(string lockName, string? lockDirectory, TimeSpan timeout, string timeoutMessage, Func<T> action)
+        {
+            if (Interlocked.Decrement(ref _remainingAllowed) >= 0)
+                return _inner.ExecuteWithLock(lockName, lockDirectory, timeout, timeoutMessage, action);
+            throw new TimeoutException("Simulated ReleaseClaimStrict cross-process mutex timeout");
+        }
+        public IDisposable? TryAcquireHandle(string lockName, string? lockDirectory, TimeSpan timeout)
+            => Interlocked.Decrement(ref _remainingAllowed) >= 0 ? _inner.TryAcquireHandle(lockName, lockDirectory, timeout) : null;
+    }
+
     // =========================================================================
     // v2.7.26 N6 (V12-V13): Long recovery preservation spanning 3 evaluation
     // windows + forced stabilization reset + overlapping scopes MUST exclude
@@ -1141,13 +1161,13 @@ public sealed class Schema13UpgradeCompatibilityTests
             // 4: Published via RNTO, waiting for PostPublishVerify (PublishedPendingVerify -> NOT unsent!)
             new("/site/published_defer.txt", "C:\\tmp\\published_defer.txt", 300, IsUpload: true),
         };
-        var states = new Dictionary<int, JobLifecycleState>
+        var states = new Dictionary<int, FtpTransferEngine.JobLifecycleState>
         {
-            [0] = JobLifecycleState.Pending,
-            [1] = JobLifecycleState.Pending,
-            [2] = JobLifecycleState.Pending,
-            [3] = JobLifecycleState.Pending,
-            [4] = JobLifecycleState.Pending,
+            [0] = FtpTransferEngine.JobLifecycleState.Pending,
+            [1] = FtpTransferEngine.JobLifecycleState.Pending,
+            [2] = FtpTransferEngine.JobLifecycleState.Pending,
+            [3] = FtpTransferEngine.JobLifecycleState.Pending,
+            [4] = FtpTransferEngine.JobLifecycleState.Pending,
         };
         var remoteStages = new[]
         {
@@ -1159,7 +1179,7 @@ public sealed class Schema13UpgradeCompatibilityTests
         };
         var partialState = new UploadJobSourceIdentityState();
         partialState.RecordAttemptStreamOutcome(
-            new UploadedStreamSha256Record("C:\\tmp\\partial.txt", "", 120, IsComplete: false, HasAnyBytesRead: true),
+            new UploadedStreamSha256Record(Sha256: "", LocalPath: "C:\\tmp\\partial.txt", RemotePath: "/site/partial.txt", SequenceId: 1L, IsComplete: false, HashedBytes: 120L, ExpectedLength: 500L, BytesRead: 120L),
             "C:\\tmp\\partial.txt");
         var sourceStates = new Dictionary<int, UploadJobSourceIdentityState>
         {
@@ -1215,22 +1235,28 @@ public sealed class Schema13UpgradeCompatibilityTests
 
         try
         {
+            bool stagedOld = false;
             var ops = new FtpTransferEngine.SafeUploadRemoteOps
             {
                 GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(10L),
                 UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
                 VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(expectedLen),
-                RenameAsync = (_, _, _) => Task.CompletedTask,
-                VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((true, false)),
+                VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, expectedLen)),
+                RenameAsync = (src, _, _) =>
+                {
+                    if (src == "/site/f3.txt") stagedOld = true;
+                    return Task.CompletedTask;
+                },
+                VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
                 EnsureConnectedAsync = _ => Task.CompletedTask,
-                CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+                CheckMainExistsAsync = (_, _) => Task.FromResult(stagedOld ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
                 GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(10L),
                 ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
                 DeleteOldAndVerifyGoneAsync = (_, _) =>
                 {
-                    // Return false so journal remains persisted as OldCleanupPending and finally MUST call ReleaseClaimStrict!
-                    // Right at this moment inject lock timeout for ReleaseClaimStrict!
-                    PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+                    // Return false -> 1st lock call (UpsertStrict saving OldCleanupPending) succeeds,
+                    // then 2nd lock call (ReleaseClaimStrict in finally) throws TimeoutException!
+                    PlatformServices.CrossProcessLock = new CountDownTimeoutLockService(prevLock, allowBeforeTimeout: 1);
                     return Task.FromResult(false);
                 },
                 TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
