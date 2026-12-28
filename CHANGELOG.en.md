@@ -1,3 +1,10 @@
+## [2.7.10] - 2026-12-28
+
+### Fix Policy Class Name in `AutoRecovery3Tests.cs` (Resolve CS0103 Across All 3 OSes)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Fixed `AutoCommand2PolicyEngine.Evaluate(...)` -> `AdaptiveCommandPolicy.Evaluate(...)` at line 6412 in `V278_P2_03_05_ProductionFtpClientUsesSharedParentListingOnAmbiguous550_AndNullableUiLogLagDiagnostics` (resolving CS0103).
+- `FTPDX.Core` production code is unchanged; all 8 v2.7.8–v2.7.9 fixes (P1×3, P2×5, 979 Core tests, 46 Windows tests, Journal Schema 13, Manifest Schema 3) remain intact.
+
 ## [2.7.9] - 2026-12-28
 
 ### Fix `FTPDX.Core` Build Errors (Resolve CS0029 / CS1662 / CS8130 / CS4010 / CS0149 Across All 3 OSes)

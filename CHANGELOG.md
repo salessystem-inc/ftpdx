@@ -1,3 +1,10 @@
+## [2.7.10] - 2026-12-28
+
+### `AutoRecovery3Tests.cs` のクラス名修正（CS0103 解消・全 3 OS ビルド対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V278_P2_03_05_ProductionFtpClientUsesSharedParentListingOnAmbiguous550_AndNullableUiLogLagDiagnostics`（L6412）内の `AutoCommand2PolicyEngine.Evaluate(...)` を実定義クラス名 `AdaptiveCommandPolicy.Evaluate(...)` へ修正（CS0103 解消）。
+- `FTPDX.Core` 本体は変更なし。v2.7.8〜v2.7.9 の全 8 件修正（P1×3・P2×5・Core 979 件・Windows 46 件・Schema 13・保全マニフェスト Schema 3）はすべて維持。
+
 ## [2.7.9] - 2026-12-28
 
 ### `FTPDX.Core` ビルドエラー修正（CS0029 / CS1662 / CS8130 / CS4010 / CS0149 解消・全 3 OS ビルド対応）
