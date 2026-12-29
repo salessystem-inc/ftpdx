@@ -1,3 +1,11 @@
+## [2.7.36] - 2026-12-29
+
+### `V2733_R1_T06` / `V2733_O2_T13` テストフィクスチャ修正（Core 1,030 件全合格対応・本番コード非変更）
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `V2733_R1_T06_RealSafeUploadPostPublishDeferAndReleaseFault_WakesWaitingPoolWorkerWithoutUserCancel`: `SafeUploadRemoteOps` 初期化子へ `PostPublishVerifyStageTimeout = TimeSpan.FromSeconds(5)` を設定し、`BoundedStageTimeoutExecutor.ExecuteAsync` が本番同様に `VerifyPublishedMainSizeAsync` の `IOException` を `directPostVerifyTimedOut = true`（`IsTransientDeferredRecoverable`）として処理する経路へ整合。
+  - `V2733_O2_T13_And_F4_T12_DownloadBeginLockFailure_ZeroRetr_StartFailedFlag_AndNestedScopesZeroDepth`: `DownloadFilteredAsync`（#1）と `ExecuteJobsAsync`（#2）の `LoadSnapshotIndexStrict()` を通過させて 3 回目の `DownloadPathOwnershipMap.BeginBatchCommitScope()` で厳密にロック失敗させるため、`allowBeforeTimeout: 1` → `2` へ修正。
+- 本番コード（`src/`・`MainForm.cs`）・Schema 14・保全マニフェスト Schema 3 は v2.7.34 / v2.7.35 から非変更。
+
 ## [2.7.35] - 2026-12-29
 
 ### `Schema13UpgradeCompatibilityTests.cs` の `V2733_R1_T06` テストビルドエラー（CS0117）修正（本番コード非変更）

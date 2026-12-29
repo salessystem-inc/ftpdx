@@ -1,3 +1,11 @@
+## [2.7.36] - 2026-12-29
+
+### Fix `V2733_R1_T06` & `V2733_O2_T13` Test Fixtures (1,030 Core Tests Full Pass, Production Code Unchanged)
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `V2733_R1_T06`: Added `PostPublishVerifyStageTimeout = TimeSpan.FromSeconds(5)` on `SafeUploadRemoteOps` so `BoundedStageTimeoutExecutor.ExecuteAsync` takes the bounded production path catching `IOException` into `IsTransientDeferredRecoverable`.
+  - `V2733_O2_T13`: Updated `CountDownTimeoutLockService` from `allowBeforeTimeout: 1` to `2` so both `LoadSnapshotIndexStrict()` calls succeed and lock timeout fires specifically on `DownloadPathOwnershipMap.BeginBatchCommitScope()`.
+- Production code (`src/`, `MainForm.cs`), Journal Schema 14, and Manifest Schema 3 remain unchanged from v2.7.34 / v2.7.35.
+
 ## [2.7.35] - 2026-12-29
 
 ### Fix CS0117 Test Build Error in `Schema13UpgradeCompatibilityTests.cs` (Production Code Unchanged)

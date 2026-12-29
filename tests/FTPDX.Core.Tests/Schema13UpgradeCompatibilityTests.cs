@@ -1898,6 +1898,7 @@ public sealed class Schema13UpgradeCompatibilityTests
                             throw new IOException("Simulated post-publish verify transient failure");
                         },
                         PreferTwoStageOverwriteStaging = false,
+                        PostPublishVerifyStageTimeout = TimeSpan.FromSeconds(5),
                         OnPostCommitJournalFault = (jk, jm) =>
                         {
                             postFaultKind = jk;
@@ -2021,8 +2022,9 @@ public sealed class Schema13UpgradeCompatibilityTests
             // (1) O2: Fail BeginBatchCommitScope via cross-process lock timeout
             //     (allow 1st lock call if plan reads ownership map, then fail BeginBatchCommitScope!)
             // First warm-read ownership map, then inject AlwaysTimeoutLockService right before BeginBatchCommitScope via ExecuteJobsAsync?
-            // Note: DownloadFilteredAsync reads ownership map before ExecuteJobsAsync, so allow 1 call for plan read and fail 2nd (BeginBatchCommitScope)!
-            PlatformServices.CrossProcessLock = new CountDownTimeoutLockService(prevLock, allowBeforeTimeout: 1);
+            // DownloadFilteredAsync (#1: L19125) and ExecuteJobsAsync (#2: L31056) each read LoadSnapshotIndexStrict(),
+            // so allow 2 calls and fail strictly on call #3 (DownloadPathOwnershipMap.BeginBatchCommitScope at L31574)!
+            PlatformServices.CrossProcessLock = new CountDownTimeoutLockService(prevLock, allowBeforeTimeout: 2);
             var startRes = await engine.DownloadFilteredAsync(
                 targets, "", localDir, maxConcurrency: 2, skipSameSize: false,
                 logs.Add, (_, _) => { }, (_, _, _, _, _) => { }, cts.Token);
