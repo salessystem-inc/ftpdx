@@ -1898,7 +1898,6 @@ public sealed class Schema13UpgradeCompatibilityTests
                             throw new IOException("Simulated post-publish verify transient failure");
                         },
                         PreferTwoStageOverwriteStaging = false,
-                        AutoRecoveryMode = AutoRecoveryMode.Standard,
                         OnPostCommitJournalFault = (jk, jm) =>
                         {
                             postFaultKind = jk;
@@ -1915,7 +1914,8 @@ public sealed class Schema13UpgradeCompatibilityTests
                     {
                         await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
                             connInfo, "sess-r1-t06", localFile, "/site/r1_t06.txt", expectedLen,
-                            ops, beforeCommitSwapAsync: null, _ => { }, CancellationToken.None);
+                            ops, beforeCommitSwapAsync: null, _ => { }, CancellationToken.None,
+                            effectiveRecoveryMode: AutoRecoveryMode.Standard);
                     }
                     catch (NonRetryableTransferException nrex) when (nrex.IsTransientDeferredRecoverable)
                     {

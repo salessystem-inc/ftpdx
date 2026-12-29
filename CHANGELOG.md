@@ -1,3 +1,10 @@
+## [2.7.35] - 2026-12-29
+
+### `Schema13UpgradeCompatibilityTests.cs` の `V2733_R1_T06` テストビルドエラー（CS0117）修正（本番コード非変更）
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `V2733_R1_T06_RealSafeUploadPostPublishDeferAndReleaseFault_WakesWaitingPoolWorkerWithoutUserCancel`（L1901）で存在しない `SafeUploadRemoteOps.AutoRecoveryMode` プロパティを指定していたビルドエラー（CS0117）を解消し、本来の引数 `ExecuteSafeUploadCoreAsync(..., effectiveRecoveryMode: AutoRecoveryMode.Standard)` へ修正。
+- 本番コード（`src/`・`MainForm.cs`）・Schema 14・保全マニフェスト Schema 3 は v2.7.34 から非変更（`FTPDX.Core` は全 3 OS で警告 0・エラー 0 でビルド通過済み）。
+
 ## [2.7.34] - 2026-12-29
 
 ### `FtpTransferEngine.cs` ローカル変数宣言順のビルドエラー（CS0841）修正

@@ -1,3 +1,10 @@
+## [2.7.35] - 2026-12-29
+
+### Fix CS0117 Test Build Error in `Schema13UpgradeCompatibilityTests.cs` (Production Code Unchanged)
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - Removed nonexistent `AutoRecoveryMode` initializer on `SafeUploadRemoteOps` in `V2733_R1_T06` (resolving CS0117) and passed `effectiveRecoveryMode: AutoRecoveryMode.Standard` to `ExecuteSafeUploadCoreAsync`.
+- Production code (`src/`, `MainForm.cs`), Journal Schema 14, and Manifest Schema 3 remain unchanged from v2.7.34.
+
 ## [2.7.34] - 2026-12-29
 
 ### Fix CS0841 Local Variable Declaration Order in `FtpTransferEngine.cs`
