@@ -1,3 +1,10 @@
+## [2.7.34] - 2026-12-29
+
+### Fix CS0841 Local Variable Declaration Order in `FtpTransferEngine.cs`
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Moved the `postCommitJournalKind` / `postCommitJournalMsg` propagation from `if (!dispatchAllowed)` (before declaration, causing CS0841) to its intended `if (retryRes.AbortedByLimitForRequeue)` branch, restoring the `journalFatalFlag` check in `if (!dispatchAllowed)`.
+- Preserves all v2.7.33 R2/R1/O1/O2 fixes, Journal Schema 14, Manifest Schema 3, and all 1,030 Core tests.
+
 ## [2.7.33] - 2026-12-29
 
 ### Resolve All v2.7.32 Deep Review Findings (R2, R1 P2x2 + O1, O2) & Expand Regression Tests

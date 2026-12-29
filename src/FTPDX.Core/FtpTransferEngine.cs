@@ -31739,16 +31739,23 @@ public class FtpTransferEngine : IAsyncDisposable
                                 JournalFatalMessage: journalFatalMessage,
                                 JournalFailureKind: (JournalLoadFailureKind)Volatile.Read(ref journalFatalKindInt));
                         }
-                        bool hasRequeuePostCommitFault = postCommitJournalKind != JournalLoadFailureKind.None;
+                        if (Volatile.Read(ref journalFatalFlag) != 0)
+                        {
+                            jobStates[jobIndex] = JobLifecycleState.Pending;
+                            return new WorkerJobResult<IRemoteStorageClient>(
+                                UpdatedClient: clientSlot.Current,
+                                CompletedForRampUp: false,
+                                IsAuthFatal: false,
+                                IsJournalFatal: true,
+                                JournalFatalMessage: journalFatalMessage,
+                                JournalFailureKind: (JournalLoadFailureKind)Volatile.Read(ref journalFatalKindInt));
+                        }
                         jobStates[jobIndex] = JobLifecycleState.Pending;
                         return new WorkerJobResult<IRemoteStorageClient>(
                             UpdatedClient: clientSlot.Current,
                             CompletedForRampUp: false,
                             IsAuthFatal: false,
-                            RequeueJob: !hasRequeuePostCommitFault,
-                            IsJournalFatal: hasRequeuePostCommitFault,
-                            JournalFatalMessage: hasRequeuePostCommitFault ? postCommitJournalMsg : null,
-                            JournalFailureKind: postCommitJournalKind);
+                            RequeueJob: true);
                     }
                     // v2.3.5: 初回リースは ExecuteWithRetryDetailedAsync の attempt 0 へ所有権移管し、
                     // どの例外経路でも再接続・次試行の前に必ず確定／解放させて Half-Open 自己デッドロックを根絶する。
@@ -32849,12 +32856,16 @@ public class FtpTransferEngine : IAsyncDisposable
                                 perfMonitor.RecordRetriedBytes(prevRep);
                             }
                         }
+                        bool hasRequeuePostCommitFault = postCommitJournalKind != JournalLoadFailureKind.None;
                         jobStates[jobIndex] = JobLifecycleState.Pending;
                         return new WorkerJobResult<IRemoteStorageClient>(
                             UpdatedClient: clientSlot.Current,
                             CompletedForRampUp: false,
                             IsAuthFatal: false,
-                            RequeueJob: true);
+                            RequeueJob: !hasRequeuePostCommitFault,
+                            IsJournalFatal: hasRequeuePostCommitFault,
+                            JournalFatalMessage: hasRequeuePostCommitFault ? postCommitJournalMsg : null,
+                            JournalFailureKind: postCommitJournalKind);
                     }
 
                     if (!deferredReverifyRequested && retryRes.IsTransientDeferredRecoverable)

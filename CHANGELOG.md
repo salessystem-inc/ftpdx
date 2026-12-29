@@ -1,3 +1,10 @@
+## [2.7.34] - 2026-12-29
+
+### `FtpTransferEngine.cs` ローカル変数宣言順のビルドエラー（CS0841）修正
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - v2.7.33 で `AbortedByLimitForRequeue` 分岐へ配置すべき `postCommitJournalKind` / `postCommitJournalMsg` 参照が、宣言前の `if (!dispatchAllowed)` 側へ誤配置されていたビルドエラー（CS0841）を修正し、`if (!dispatchAllowed)` は `journalFatalFlag` 確認へ、`if (retryRes.AbortedByLimitForRequeue)` 側へ `hasRequeuePostCommitFault` 伝播を正しく配置。
+- v2.7.33 の R2・R1・O1・O2 全修正、Schema 14、保全マニフェスト Schema 3、および Core 1,030 件テスト構成はすべて維持。
+
 ## [2.7.33] - 2026-12-29
 
 ### v2.7.32 徹底レビュー全件（R2・R1 P2×2 ＋ O1・O2 補足）完全修正＆回帰テスト拡充
