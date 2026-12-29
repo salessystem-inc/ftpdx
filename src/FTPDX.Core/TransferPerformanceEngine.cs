@@ -1542,7 +1542,8 @@ public sealed class AutoTurboConcurrencyController
         Action<int>? onDeferredQueueCountChanged = null,
         Action<JournalLoadFailureKind, string>? onJournalFatal = null,
         CancellationToken externalDispatchStopToken = default,
-        Func<(bool Active, JournalLoadFailureKind Kind, string? Message)>? externalJournalFatalStateProvider = null) where TClient : class
+        Func<(bool Active, JournalLoadFailureKind Kind, string? Message)>? externalJournalFatalStateProvider = null,
+        Func<int, CancellationToken, Task>? onBeforePreConnectThrottleForTest = null) where TClient : class
     {
         var requeue = new ConcurrentQueue<TJob>();
         // BUILD-02 (v2.3.8): remainingJobs をローカル関数より前に必ず宣言する
@@ -1984,6 +1985,12 @@ public sealed class AutoTurboConcurrencyController
                     (shouldSkipInitialStaggerForWorker == null || !shouldSkipInitialStaggerForWorker(wid)))
                 {
                     try { await Task.Delay(wid * initialStaggerMs, dispatchCt); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested && IsFatalStopSignaled()) { return; }
+                }
+                if (IsFatalStopSignaled() || dispatchCt.IsCancellationRequested) return;
+                if (onBeforePreConnectThrottleForTest != null)
+                {
+                    try { await onBeforePreConnectThrottleForTest(wid, dispatchCt); }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested && IsFatalStopSignaled()) { return; }
                 }
                 if (IsFatalStopSignaled() || dispatchCt.IsCancellationRequested) return;

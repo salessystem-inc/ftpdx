@@ -1010,13 +1010,23 @@ internal static class UploadRecoveryJournal
         Converters = { new JsonStringEnumConverter() }
     };
     private static readonly UTF8Encoding Utf8NoBom = new(false);
-    // v2.7.33 (R2): 同一プロセス・同一接続セッション内での再取得世代を厳密区別するためのローカル claim トークン管理。
+    // v2.7.37 (J1 / R2): 同一プロセス・同一接続セッション内の再取得世代を厳密区別しつつ、
+    // 完了済みエントリを確実に回収するための統合 claim ライフサイクル管理。
+    // ActiveToken == 0 && PendingRepairToken == 0 && InFlightReleaseCount <= 0 で即座に辞書から退役させる。
+    private sealed class ClaimLifecycleState
+    {
+        public long LatestIssuedToken;
+        public long ActiveToken;
+        public long PendingRepairToken;
+        public int InFlightReleaseCount;
+    }
+
     private static readonly object LocalClaimSync = new();
     private static long _nextLocalClaimToken;
-    private static readonly Dictionary<string, long> ActiveInProcessClaims = new(StringComparer.Ordinal);
-    private static readonly Dictionary<string, long> LatestIssuedClaimTokens = new(StringComparer.Ordinal);
-    private static readonly Dictionary<string, long> PendingClaimReleaseRepairs = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, ClaimLifecycleState> LocalClaimStates = new(StringComparer.Ordinal);
     internal static Action? OnAfterReleaseUnlockBeforeOuterFinallyForTest { get; set; }
+    internal static Action? OnBeforeReleaseCatchRecordPendingForTest { get; set; }
+    internal static Action? OnBeforeSaveDocumentForTest { get; set; }
 
     public static readonly string CurrentInstanceId = Guid.NewGuid().ToString("N");
     public static readonly int CurrentProcessId = Environment.ProcessId;
@@ -1040,8 +1050,39 @@ internal static class UploadRecoveryJournal
     private static bool _pendingBatchFinalization;
     internal static int ActiveBatchScopeDepthForTest { get { lock (LocalBatchScopeSync) return _localActiveBatchScopeCount; } }
     internal static bool HasPendingBatchFinalizationForTest { get { lock (LocalBatchScopeSync) return _pendingBatchFinalization; } }
-    internal static int PendingClaimReleaseRepairCount { get { lock (LocalClaimSync) return PendingClaimReleaseRepairs.Count; } }
-    internal static bool IsEntryActiveInProcessForTest(string entryId) { lock (LocalClaimSync) return ActiveInProcessClaims.ContainsKey(entryId); }
+    internal static int TrackedClaimLifecycleCount { get { lock (LocalClaimSync) return LocalClaimStates.Count; } }
+    internal static int ActiveInProcessClaimCount
+    {
+        get
+        {
+            lock (LocalClaimSync)
+            {
+                int cnt = 0;
+                foreach (var st in LocalClaimStates.Values) if (st.ActiveToken > 0) cnt++;
+                return cnt;
+            }
+        }
+    }
+    internal static int PendingClaimReleaseRepairCount
+    {
+        get
+        {
+            lock (LocalClaimSync)
+            {
+                int cnt = 0;
+                foreach (var st in LocalClaimStates.Values) if (st.PendingRepairToken > 0) cnt++;
+                return cnt;
+            }
+        }
+    }
+    internal static bool IsEntryActiveInProcessForTest(string entryId)
+    {
+        if (string.IsNullOrWhiteSpace(entryId)) return false;
+        lock (LocalClaimSync)
+        {
+            return LocalClaimStates.TryGetValue(entryId, out var st) && st.ActiveToken > 0;
+        }
+    }
     private static readonly AsyncLocal<Action<TimeSpan>?> CurrentLockWaitObserver = new();
     private static readonly AsyncLocal<Action<TimeSpan>?> CurrentJournalOpObserver = new();
     private static bool _batchBackupSeeded;
@@ -1291,9 +1332,36 @@ internal static class UploadRecoveryJournal
         }
     }
 
+    private static ClaimLifecycleState GetOrCreateClaimStateLocked(string entryId)
+    {
+        if (!LocalClaimStates.TryGetValue(entryId, out var st))
+        {
+            st = new ClaimLifecycleState();
+            LocalClaimStates[entryId] = st;
+        }
+        return st;
+    }
+
+    private static void TryRetireClaimStateLocked(string entryId, ClaimLifecycleState st)
+    {
+        // v2.7.37 (J1): active claim・修復予約・実行中 Release のすべてが 0 になった時点でのみ辞書から完全回収する。
+        // _nextLocalClaimToken はプロセス全体で単調増加しリセットしないため、退役後に再取得されても新世代 > 旧世代が常に保証される。
+        if (st.ActiveToken == 0 && st.PendingRepairToken == 0 && st.InFlightReleaseCount <= 0)
+        {
+            LocalClaimStates.Remove(entryId);
+        }
+    }
+
     private static bool HasAnyPendingClaimReleaseRepairs()
     {
-        lock (LocalClaimSync) return PendingClaimReleaseRepairs.Count > 0;
+        lock (LocalClaimSync)
+        {
+            foreach (var st in LocalClaimStates.Values)
+            {
+                if (st.PendingRepairToken > 0) return true;
+            }
+            return false;
+        }
     }
 
     private static long IssueAndMarkActiveClaimToken(string entryId)
@@ -1302,10 +1370,11 @@ internal static class UploadRecoveryJournal
         if (string.IsNullOrWhiteSpace(entryId)) return tok;
         lock (LocalClaimSync)
         {
-            LatestIssuedClaimTokens[entryId] = tok;
-            ActiveInProcessClaims[entryId] = tok;
+            var st = GetOrCreateClaimStateLocked(entryId);
+            st.LatestIssuedToken = tok;
+            st.ActiveToken = tok;
             // v2.7.33 (R2): 新世代の所有権取得確定時に、当該エントリへの古い解除失敗予約を原子的に無効化する
-            PendingClaimReleaseRepairs.Remove(entryId);
+            st.PendingRepairToken = 0;
         }
         return tok;
     }
@@ -1317,9 +1386,10 @@ internal static class UploadRecoveryJournal
         {
             foreach (var (id, tok) in keys)
             {
-                if (PendingClaimReleaseRepairs.TryGetValue(id, out long curTok) && curTok == tok)
+                if (LocalClaimStates.TryGetValue(id, out var st) && st.PendingRepairToken == tok)
                 {
-                    PendingClaimReleaseRepairs.Remove(id);
+                    st.PendingRepairToken = 0;
+                    TryRetireClaimStateLocked(id, st);
                 }
             }
         }
@@ -1332,37 +1402,42 @@ internal static class UploadRecoveryJournal
     {
         repairedKeysToCommitAfterSave = new List<(string Id, long Token)>();
         obsoleteKeysToRemoveNow = new List<(string Id, long Token)>();
-        (string Id, long Token)[] snapshot;
+        var snapshotList = new List<(string Id, long Token)>();
         lock (LocalClaimSync)
         {
-            if (PendingClaimReleaseRepairs.Count == 0) return 0;
-            snapshot = new (string Id, long Token)[PendingClaimReleaseRepairs.Count];
-            int k = 0;
-            foreach (var kv in PendingClaimReleaseRepairs) snapshot[k++] = (kv.Key, kv.Value);
+            foreach (var kv in LocalClaimStates)
+            {
+                if (kv.Value.PendingRepairToken > 0)
+                {
+                    snapshotList.Add((kv.Key, kv.Value.PendingRepairToken));
+                }
+            }
         }
+        if (snapshotList.Count == 0) return 0;
 
         int repaired = 0;
-        foreach (var (rid, failedToken) in snapshot)
+        foreach (var (rid, failedToken) in snapshotList)
         {
-            // v2.7.33 (R2): 現在稼働中の claim または新世代へ移行済みのエントリは絶対にディスク所有権を消去しない
+            // v2.7.33 (R2) / v2.7.37 (J1): 現在稼働中の claim または新世代へ移行済みのエントリは絶対にディスク所有権を消去しない
             bool skipActiveOrSuperseded = false;
             bool isSupersededObsolete = false;
             lock (LocalClaimSync)
             {
-                if (ActiveInProcessClaims.TryGetValue(rid, out long activeTok))
+                if (LocalClaimStates.TryGetValue(rid, out var st))
                 {
-                    skipActiveOrSuperseded = true;
-                    if (failedToken > 0 && activeTok != failedToken)
+                    if (st.ActiveToken > 0)
                     {
+                        skipActiveOrSuperseded = true;
+                        if (failedToken > 0 && st.ActiveToken != failedToken)
+                        {
+                            isSupersededObsolete = true;
+                        }
+                    }
+                    else if (failedToken > 0 && st.LatestIssuedToken > failedToken)
+                    {
+                        skipActiveOrSuperseded = true;
                         isSupersededObsolete = true;
                     }
-                }
-                else if (failedToken > 0 &&
-                         LatestIssuedClaimTokens.TryGetValue(rid, out long latestTok) &&
-                         latestTok > failedToken)
-                {
-                    skipActiveOrSuperseded = true;
-                    isSupersededObsolete = true;
                 }
             }
             if (skipActiveOrSuperseded)
@@ -1594,23 +1669,18 @@ internal static class UploadRecoveryJournal
     public static void MarkActiveInProcess(string entryId) => _ = IssueAndMarkActiveClaimToken(entryId);
 
     public static void UnmarkActiveInProcess(string entryId)
-    {
-        if (string.IsNullOrWhiteSpace(entryId)) return;
-        lock (LocalClaimSync)
-        {
-            ActiveInProcessClaims.Remove(entryId);
-        }
-    }
+        => UnmarkActiveInProcess(entryId, expectedClaimToken: 0);
 
     public static void UnmarkActiveInProcess(string entryId, long expectedClaimToken)
     {
         if (string.IsNullOrWhiteSpace(entryId)) return;
         lock (LocalClaimSync)
         {
-            if (expectedClaimToken <= 0 ||
-                (ActiveInProcessClaims.TryGetValue(entryId, out long curTok) && curTok == expectedClaimToken))
+            if (!LocalClaimStates.TryGetValue(entryId, out var st)) return;
+            if (expectedClaimToken <= 0 || st.ActiveToken == expectedClaimToken)
             {
-                ActiveInProcessClaims.Remove(entryId);
+                st.ActiveToken = 0;
+                TryRetireClaimStateLocked(entryId, st);
             }
         }
     }
@@ -1625,7 +1695,12 @@ internal static class UploadRecoveryJournal
         if (string.Equals(entry.OwnerInstanceId, CurrentInstanceId, StringComparison.Ordinal))
         {
             bool isActive;
-            lock (LocalClaimSync) isActive = ActiveInProcessClaims.ContainsKey(entry.Id);
+            lock (LocalClaimSync)
+            {
+                isActive = !string.IsNullOrWhiteSpace(entry.Id) &&
+                           LocalClaimStates.TryGetValue(entry.Id, out var st) &&
+                           st.ActiveToken > 0;
+            }
             return isActive
                 ? OwnerLivenessState.Live
                 : OwnerLivenessState.Dead;
@@ -2397,15 +2472,35 @@ internal static class UploadRecoveryJournal
 
     public static void ReleaseClaimStrict(string entryId, long? expectedClaimToken)
     {
+        if (string.IsNullOrWhiteSpace(entryId)) return;
+
         long tokenToRelease = expectedClaimToken ?? 0;
-        if (tokenToRelease <= 0 && !string.IsNullOrWhiteSpace(entryId))
+        ClaimLifecycleState? trackedState = null;
+        lock (LocalClaimSync)
         {
-            lock (LocalClaimSync)
+            if (LocalClaimStates.TryGetValue(entryId, out var existing))
             {
-                if (!ActiveInProcessClaims.TryGetValue(entryId, out tokenToRelease))
+                if (tokenToRelease <= 0)
                 {
-                    LatestIssuedClaimTokens.TryGetValue(entryId, out tokenToRelease);
+                    tokenToRelease = existing.ActiveToken > 0 ? existing.ActiveToken : existing.LatestIssuedToken;
                 }
+                // v2.7.37 (J1 / R2): 入口時点で既に新世代へ移行済みの遅延 Release は即座に無害終了する
+                if (tokenToRelease > 0 && existing.LatestIssuedToken > tokenToRelease)
+                {
+                    return;
+                }
+                existing.InFlightReleaseCount++;
+                trackedState = existing;
+            }
+            else
+            {
+                var tmp = new ClaimLifecycleState
+                {
+                    LatestIssuedToken = tokenToRelease,
+                    InFlightReleaseCount = 1
+                };
+                LocalClaimStates[entryId] = tmp;
+                trackedState = tmp;
             }
         }
 
@@ -2413,23 +2508,20 @@ internal static class UploadRecoveryJournal
         {
             ExecuteWithLock(() =>
             {
-                // v2.7.33 (R2): 外部ロック取得前に別スレッドが同一エントリを新世代で再取得していた場合、
-                // 古い claim からの遅延 Release は新 claim のディスク所有権・active 状態を一切触らない。
                 bool isStaleRelease = false;
-                if (tokenToRelease > 0 && !string.IsNullOrWhiteSpace(entryId))
+                lock (LocalClaimSync)
                 {
-                    lock (LocalClaimSync)
+                    if (tokenToRelease > 0 &&
+                        LocalClaimStates.TryGetValue(entryId, out var stNow) &&
+                        stNow.LatestIssuedToken > tokenToRelease)
                     {
-                        if (LatestIssuedClaimTokens.TryGetValue(entryId, out long latestTok) && latestTok > tokenToRelease)
-                        {
-                            isStaleRelease = true;
-                        }
+                        isStaleRelease = true;
                     }
                 }
 
                 var doc = LoadDocumentStrictUnlocked();
                 bool modified = false;
-                if (!isStaleRelease && !string.IsNullOrWhiteSpace(entryId))
+                if (!isStaleRelease)
                 {
                     int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, entryId, StringComparison.Ordinal));
                     if (idx >= 0)
@@ -2455,19 +2547,21 @@ internal static class UploadRecoveryJournal
                     CommitPendingRepairRemovals(repairedKeys);
                 }
 
-                if (!isStaleRelease && !string.IsNullOrWhiteSpace(entryId))
+                if (!isStaleRelease)
                 {
                     lock (LocalClaimSync)
                     {
-                        if (PendingClaimReleaseRepairs.TryGetValue(entryId, out long pendTok) &&
-                            (tokenToRelease <= 0 || pendTok <= tokenToRelease))
+                        if (LocalClaimStates.TryGetValue(entryId, out var stNow))
                         {
-                            PendingClaimReleaseRepairs.Remove(entryId);
-                        }
-                        if (tokenToRelease <= 0 ||
-                            (ActiveInProcessClaims.TryGetValue(entryId, out long curTok) && curTok == tokenToRelease))
-                        {
-                            ActiveInProcessClaims.Remove(entryId);
+                            if (stNow.PendingRepairToken > 0 &&
+                                (tokenToRelease <= 0 || stNow.PendingRepairToken <= tokenToRelease))
+                            {
+                                stNow.PendingRepairToken = 0;
+                            }
+                            if (tokenToRelease <= 0 || stNow.ActiveToken == tokenToRelease)
+                            {
+                                stNow.ActiveToken = 0;
+                            }
                         }
                     }
                 }
@@ -2478,16 +2572,17 @@ internal static class UploadRecoveryJournal
         }
         catch
         {
-            if (!string.IsNullOrWhiteSpace(entryId))
+            // v2.7.37 (C4): 遅延 catch 前に新世代が取得・完了しても InFlightReleaseCount > 0 により
+            // LatestIssuedToken が保持されているため、古い pending が復活することは絶対にない。
+            OnBeforeReleaseCatchRecordPendingForTest?.Invoke();
+            lock (LocalClaimSync)
             {
-                lock (LocalClaimSync)
+                if (LocalClaimStates.TryGetValue(entryId, out var stNow))
                 {
-                    bool supersededByNewerClaim = tokenToRelease > 0 &&
-                        LatestIssuedClaimTokens.TryGetValue(entryId, out long latestTok) &&
-                        latestTok > tokenToRelease;
+                    bool supersededByNewerClaim = tokenToRelease > 0 && stNow.LatestIssuedToken > tokenToRelease;
                     if (!supersededByNewerClaim)
                     {
-                        PendingClaimReleaseRepairs[entryId] = tokenToRelease;
+                        stNow.PendingRepairToken = tokenToRelease > 0 ? tokenToRelease : Math.Max(1L, stNow.LatestIssuedToken);
                     }
                 }
             }
@@ -2495,7 +2590,21 @@ internal static class UploadRecoveryJournal
         }
         finally
         {
-            UnmarkActiveInProcess(entryId, tokenToRelease);
+            lock (LocalClaimSync)
+            {
+                if (LocalClaimStates.TryGetValue(entryId, out var stNow))
+                {
+                    if (tokenToRelease <= 0 || stNow.ActiveToken == tokenToRelease)
+                    {
+                        stNow.ActiveToken = 0;
+                    }
+                    if (trackedState != null)
+                    {
+                        stNow.InFlightReleaseCount = Math.Max(0, stNow.InFlightReleaseCount - 1);
+                    }
+                    TryRetireClaimStateLocked(entryId, stNow);
+                }
+            }
         }
     }
 
@@ -2662,8 +2771,12 @@ internal static class UploadRecoveryJournal
             SaveDocumentStrictUnlocked(doc, forceCompactWal: true);
             lock (LocalClaimSync)
             {
-                ActiveInProcessClaims.Remove(priorPreservedEntryId);
-                PendingClaimReleaseRepairs.Remove(priorPreservedEntryId);
+                if (LocalClaimStates.TryGetValue(priorPreservedEntryId, out var stPrior))
+                {
+                    stPrior.ActiveToken = 0;
+                    stPrior.PendingRepairToken = 0;
+                    TryRetireClaimStateLocked(priorPreservedEntryId, stPrior);
+                }
             }
             issuedToken = IssueAndMarkActiveClaimToken(newEntry.Id);
             return true;
@@ -3030,8 +3143,12 @@ internal static class UploadRecoveryJournal
             }
             lock (LocalClaimSync)
             {
-                ActiveInProcessClaims.Remove(entryId);
-                PendingClaimReleaseRepairs.Remove(entryId);
+                if (LocalClaimStates.TryGetValue(entryId, out var stRem))
+                {
+                    stRem.ActiveToken = 0;
+                    stRem.PendingRepairToken = 0;
+                    TryRetireClaimStateLocked(entryId, stRem);
+                }
             }
             return true;
         });
@@ -6500,6 +6617,7 @@ internal static class UploadRecoveryJournal
         bool isMigration = false,
         bool requireDurableFlush = false)
     {
+        OnBeforeSaveDocumentForTest?.Invoke();
         bool inBatch = _activeBatchScopeDepth > 0;
         bool hasRiskyState = doc.Entries.Any(IsRiskyJournalEntry);
         bool durableFlush = requireDurableFlush || isMigration || !inBatch || forceCompactWal;

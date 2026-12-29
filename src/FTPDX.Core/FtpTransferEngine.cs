@@ -6033,6 +6033,9 @@ public class FtpTransferEngine : IAsyncDisposable
     public FtpConnectionInfo? ActiveConnectionInfo => _connInfo;
     public string ActiveSessionId => _activeSessionId;
     internal IRemoteStorageClient? ActiveBrowseClientForTest => _browseClient;
+    internal IDisposable EnterRecoveryPriorityForTest() => _recoveryPriorityGate.EnterRecoveryPriority();
+    internal Func<int, CancellationToken, Task>? OnBeforePreConnectThrottleForTest { get; set; }
+    internal Action? OnEnteredPriorityWaitForTest { get; set; }
     internal void SetBrowseClientForTest(IRemoteStorageClient? client) => _browseClient = client;
     public string ActiveSiteKey => _connInfo == null ? "" : BuildSiteKey(_connInfo);
     public string ActiveResourceKey => _connInfo == null ? "" : BuildResourceKey(_connInfo);
@@ -12618,7 +12621,8 @@ public class FtpTransferEngine : IAsyncDisposable
         string PriorPreservedEntryId,
         string PreservationDirectory,
         string ManifestPath,
-        string ManifestSha256);
+        string ManifestSha256,
+        long PriorClaimToken = 0);
 
     private static bool IsWebSensitiveSourceFile(string? remotePath)
     {
@@ -12796,7 +12800,8 @@ public class FtpTransferEngine : IAsyncDisposable
         Func<StrictRecoveryMutationRequest, CancellationToken, Task<bool>>? confirmStrictServerMutationAsync = null,
         string? expectedCurrentSourceSha256 = null,
         long expectedCurrentSourceSize = -1L,
-        string? currentJobExecutionId = null)
+        string? currentJobExecutionId = null,
+        Action? onPublishedToMain = null)
     {
         string resKey = BuildResourceKey(info);
         UploadJournalEntry? blocker;
@@ -13024,6 +13029,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                 userCt.ThrowIfCancellationRequested();
                                 await recOps.RenameAsync(claimed.TempRemotePath, claimed.RemotePath, reuploadBudgetCts.Token).ConfigureAwait(false);
                                 claimed.State = UploadJournalState.Swapped;
+                                onPublishedToMain?.Invoke();
                                 UploadRecoveryJournal.UpsertStrict(claimed);
                                 long pubSz = await recOps.GetVerifiedRemoteSizeAsync(claimed.RemotePath, reuploadBudgetCts.Token).ConfigureAwait(false);
                                 if (pubSz == claimed.ExpectedNewSize)
@@ -13291,7 +13297,8 @@ public class FtpTransferEngine : IAsyncDisposable
                         PriorPreservedEntryId: presRes.PreservedEntryId,
                         PreservationDirectory: presRes.PreservationDirectory,
                         ManifestPath: presRes.ManifestPath,
-                        ManifestSha256: presRes.ManifestSha256);
+                        ManifestSha256: presRes.ManifestSha256,
+                        PriorClaimToken: reuploadClaimToken);
                     return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.Cleared, Detail: presRes.Detail), handover);
                 }
                 if (presRes.Outcome == FullCandidatePreservationOutcome.TransientDeferred)
@@ -16907,7 +16914,7 @@ public class FtpTransferEngine : IAsyncDisposable
             State = UploadJournalState.PathOperationLock
         };
 
-        UploadRecoveryJournal.RegisterNewStrict(opLock);
+        UploadRecoveryJournal.RegisterNewStrict(opLock, out long opLockClaimToken);
         try
         {
             await ExecuteBrowseMutationLockedAsync<bool>(async (_, reconnect) =>
@@ -16925,7 +16932,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         finally
         {
-            try { UploadRecoveryJournal.RemoveStrict(opLock.Id); } catch { UploadRecoveryJournal.UnmarkActiveInProcess(opLock.Id); }
+            try { UploadRecoveryJournal.RemoveStrict(opLock.Id); } catch { UploadRecoveryJournal.UnmarkActiveInProcess(opLock.Id, opLockClaimToken); }
         }
     }
 
@@ -16950,7 +16957,7 @@ public class FtpTransferEngine : IAsyncDisposable
             State = UploadJournalState.PathOperationLock
         };
 
-        UploadRecoveryJournal.RegisterNewStrict(opLock);
+        UploadRecoveryJournal.RegisterNewStrict(opLock, out long opLockClaimToken);
         try
         {
             await ExecuteBrowseMutationLockedAsync<bool>(async (_, reconnect) =>
@@ -16971,7 +16978,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         finally
         {
-            try { UploadRecoveryJournal.RemoveStrict(opLock.Id); } catch { UploadRecoveryJournal.UnmarkActiveInProcess(opLock.Id); }
+            try { UploadRecoveryJournal.RemoveStrict(opLock.Id); } catch { UploadRecoveryJournal.UnmarkActiveInProcess(opLock.Id, opLockClaimToken); }
         }
     }
 
@@ -31138,6 +31145,7 @@ public class FtpTransferEngine : IAsyncDisposable
             while (_recoveryPriorityGate.IsRecoveryPriorityActive)
             {
                 tok.ThrowIfCancellationRequested();
+                OnEnteredPriorityWaitForTest?.Invoke();
                 turboController?.SetRecoveryPriorityPaused(true);
                 bool cleared = await _recoveryPriorityGate.WaitIfRecoveryPriorityActiveAsync(tok, TimeSpan.FromSeconds(2));
                 if (cleared && !_recoveryPriorityGate.IsRecoveryPriorityActive)
@@ -32386,7 +32394,8 @@ public class FtpTransferEngine : IAsyncDisposable
                                                     confirmStrictServerMutationAsync: overwritePolicy?.ConfirmStrictServerMutationAsync,
                                                     expectedCurrentSourceSha256: job.ExpectedSourceIdentity?.Sha256 ?? jobSourceState.ProvenSha256,
                                                     expectedCurrentSourceSize: currentLocalSize,
-                                                    currentJobExecutionId: jobExecutionIds[jobIndex]);
+                                                    currentJobExecutionId: jobExecutionIds[jobIndex],
+                                                    onPublishedToMain: () => AdvanceJobRemoteStage(jobIndex, UploadJobRemoteStage.PublishedPendingVerify));
                                             }
                                             preservedHandoverForJob = handoverToken;
                                             if (preRecRes.Outcome == ReuploadPreRecoveryOutcome.PublishedAndVerified)
@@ -32571,7 +32580,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                             {
                                                 try
                                                 {
-                                                    UploadRecoveryJournal.ReleaseClaimStrict(preservedHandoverForJob.PriorPreservedEntryId);
+                                                    UploadRecoveryJournal.ReleaseClaimStrict(preservedHandoverForJob.PriorPreservedEntryId, preservedHandoverForJob.PriorClaimToken > 0 ? preservedHandoverForJob.PriorClaimToken : null);
                                                 }
                                                 catch (Exception relHoEx)
                                                 {
@@ -33312,7 +33321,8 @@ public class FtpTransferEngine : IAsyncDisposable
             externalJournalFatalStateProvider: () => (
                 Volatile.Read(ref journalFatalFlag) != 0,
                 (JournalLoadFailureKind)Volatile.Read(ref journalFatalKindInt),
-                journalFatalMessage));
+                journalFatalMessage),
+            onBeforePreConnectThrottleForTest: OnBeforePreConnectThrottleForTest);
         }
         finally
         {

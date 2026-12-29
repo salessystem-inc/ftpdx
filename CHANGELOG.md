@@ -1,3 +1,16 @@
+## [2.7.37] - 2026-12-29
+
+### v2.7.36 徹底レビュー指摘 J1 (P2) 完了済み世代管理記録の安全な自動退役・O1 公開後 `finally` 例外境界補強＆実経路統合試験拡充
+- **J1 (P2) claim 世代管理の参照カウント付き安全な退役 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - 旧 3 辞書（`ActiveInProcessClaims` / `LatestIssuedClaimTokens` / `PendingClaimReleaseRepairs`）を、`LocalClaimSync` ロック下の単一 `Dictionary<string, ClaimLifecycleState> LocalClaimStates`（`LatestIssuedToken`・`ActiveToken`・`PendingRepairToken`・`InFlightReleaseCount`）へ統合。
+  - `ActiveToken == 0 && PendingRepairToken == 0 && InFlightReleaseCount <= 0` を満たした瞬間にのみ辞書から完全回収する `TryRetireClaimStateLocked` を導入し、通常転送の累積件数に比例するメモリ保持を解消。単調増加カウンタ `_nextLocalClaimToken` はリセットしないため、退役後の再取得でも旧世代との大小関係を維持。
+  - `ReleaseClaimStrict` は実行中 `InFlightReleaseCount` で退役を抑止し、遅延 `catch` による古い修復予約の復活や遅延外側 `finally` による新 claim 解除を防止。
+  - `PreservedReuploadHandoverToken.PriorClaimToken` と `RenameItemAsync` / `DeleteItemAsync` の `PathOperationLock` にも明示トークンを配線し、全呼出し元の寿命管理を統一。
+- **O1 (低優先補強) 公開後 `finally` の解除失敗時でも公開段階を保持 (`FtpTransferEngine.cs`)**:
+  - `TryRecoverBlockingEntryForReuploadAsync` に `onPublishedToMain` コールバックを追加し、`OldStagedConfirmed` からの `TEMP -> MAIN` の `RNTO` 成功・`Swapped` 確定直後に単調通知することで、後続 `finally` の `ReleaseClaimStrict` が例外を投げても `UploadJobRemoteStage.PublishedPendingVerify` が失われないよう補強。
+- **回帰・実経路統合テスト拡充（Core 1,030 → 1,037 件）**:
+  - `Schema13UpgradeCompatibilityTests.cs` の `V2733_R2_T04` へ実際の foreign instance owner 不変検証を追加し、J1（C1〜C6：1,000 件 × 3 バッチのゼロ蓄積、遅延 `Release`/`catch` 競合、repair/新規 claim 保存失敗、handover/`PathOperationLock`、実ループバック FTP 複数バッチ＋再接続）、R1（本番 `UploadPathsAsync` → `ExecuteJobsAsync` → `RunManagedWorkerPoolWithSlotAsync` 貫通）、O1（実ループバック `TryRecoverBlockingEntryForReuploadAsync` の公開前 defer・公開後 defer・`finally` 解除失敗の 3 対照）の 7 テストを追加（静的監査通過・CI 実行および実機検証はプッシュ後確認）。
+
 ## [2.7.36] - 2026-12-29
 
 ### `V2733_R1_T06` / `V2733_O2_T13` テストフィクスチャ修正（Core 1,030 件全合格対応・本番コード非変更）

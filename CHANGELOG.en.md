@@ -1,3 +1,15 @@
+## [2.7.37] - 2026-12-29
+
+### Fix v2.7.36 Review Finding J1 (P2) Safe Lifecycle Retirement of Claim Generation Records, Harden O1 Post-Publish `finally` Boundary & Expand Real-Path Integration Tests
+- **J1 (P2) Reference-Counted Safe Retirement for Claim Generation Tracking (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - Consolidated `ActiveInProcessClaims`, `LatestIssuedClaimTokens`, and `PendingClaimReleaseRepairs` into a single `Dictionary<string, ClaimLifecycleState> LocalClaimStates` under `LocalClaimSync` tracking `LatestIssuedToken`, `ActiveToken`, `PendingRepairToken`, and `InFlightReleaseCount`.
+  - Added `TryRetireClaimStateLocked` to retire entries immediately once `ActiveToken == 0 && PendingRepairToken == 0 && InFlightReleaseCount <= 0`, eliminating unbounded memory growth across repeated normal uploads while keeping `_nextLocalClaimToken` strictly monotonic.
+  - `ReleaseClaimStrict` holds `InFlightReleaseCount` across `try/catch/finally` so delayed old catches cannot revive obsolete repairs and delayed outer `finally` blocks cannot unmark reclaimed entries.
+  - Wired explicit claim tokens through `PreservedReuploadHandoverToken.PriorClaimToken` and `RenameItemAsync`/`DeleteItemAsync` `PathOperationLock`.
+- **O1 (Supplement) Preserve Published Stage Across `finally` Release Fault (`FtpTransferEngine.cs`)**:
+  - Added `onPublishedToMain` to `TryRecoverBlockingEntryForReuploadAsync`, firing immediately after `TEMP -> MAIN` `RenameAsync` succeeds so `UploadJobRemoteStage.PublishedPendingVerify` is preserved even if `finally` `ReleaseClaimStrict` throws.
+- **Tests (1,030 -> 1,037 Core Tests)**: Added actual foreign-instance owner verification to `V2733_R2_T04` and 7 new tests covering J1 (C1–C6), R1 production `UploadPathsAsync`/`ExecuteJobsAsync` integration, and O1 real loopback `TryRecoverBlockingEntryForReuploadAsync` 3-way contrast.
+
 ## [2.7.36] - 2026-12-29
 
 ### Fix `V2733_R1_T06` & `V2733_O2_T13` Test Fixtures (1,030 Core Tests Full Pass, Production Code Unchanged)
