@@ -1,3 +1,20 @@
+## [2.7.33] - 2026-12-29
+
+### v2.7.32 徹底レビュー全件（R2・R1 P2×2 ＋ O1・O2 補足）完全修正＆回帰テスト拡充
+- **R2 (P2) claim 世代トークンによる所有権解除・修復・再取得の厳密管理 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - 単調増加するローカル claim 世代トークン（`LocalClaimSync` 下の `ActiveInProcessClaims` / `LatestIssuedClaimTokens` / `PendingClaimReleaseRepairs`）を導入（既存 Schema 14・Schema 13 互換を完全維持）。
+  - 再取得確定時（`TryClaimForRecoveryStrict` / `TryClaimForManualResolutionWithTokenStrict` / `RegisterNewStrict` / `RegisterNewReplacingPreservedReuploadStrict`）に旧解除失敗予約を排他下で無効化し、新世代トークンを発行。
+  - `RepairPendingClaimReleasesUnlocked` は稼働中または新世代移行済みの claim のディスク所有権を絶対に消去せず、保存成功後に対象トークン一致分のみを削除（一括 snapshot 削除を廃止）。
+  - `ReleaseClaimStrict(entryId, expectedClaimToken)` と `UnmarkActiveInProcess(entryId, expectedClaimToken)` を全復旧・手動解決・SafeUpload 呼出し元へ配線し、遅延した旧 Release や旧外側 `finally` が再取得済み新 claim を誤解除する競合を根絶。
+- **R1 (P2) 公開後再検証待ち＋解除失敗時の共通停止を pool へ即時伝達 (`TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - `RunManagedWorkerPoolWithSlotAsync` に `externalDispatchStopToken` と `externalJournalFatalStateProvider` を新設し、`ExecuteJobsAsync` の `dispatchStopCts` を pool 側の `stopNewDispatchCts` へ直結（実行中リモート変更の整合用 `ct` とは分離）。
+  - `ExecuteJobsAsync` の `deferredReverifyRequested` および `AbortedByLimitForRequeue` 早期 return からも `postCommitJournalKind` を `IsJournalFatal` として返却し、pool 側では `IsAuthFatal` / `IsSecurityRejected` / `IsJournalFatal` / 外部停止通知を `DeferForReverify` / `RequeueJob` より先に評価するよう分岐順を修正。
+- **O1 (補足) TEMP 工程再開からの公開切替段階通知 (`AutoRecovery2Engine.cs` / `FtpTransferEngine.cs`)**:
+  - `ReuploadPreRecoveryResult` に `PublishedToMain` を追加し、`OldStagedConfirmed` からの `TEMP -> MAIN` 公開成功後に一時再待機となった場合のみ `UploadJobRemoteStage.PublishedPendingVerify` へ昇格（公開前 defer は昇格させない）。
+- **O2 (補足) ダウンロード開始ロック失敗と保存後記録確定失敗の厳密分離 (`FtpTransferEngine.cs` / `MainForm.cs` / `MainWindow.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - `TransferResult.DownloadOwnershipStartFailed` と専用文言 `msg.transfer_download_ownership_start_blocked`（日英）を追加し、開始前ロック失敗時に「本体は保存済み」と誤表示しないよう分離。
+- **回帰・結合テスト拡充（Core 1,023 → 1,030 件）**: `Schema13UpgradeCompatibilityTests.cs` に R2（T01〜T04）・R1（T06〜T07）・O1（T11）・O2/F4 重複スコープ（T12〜T13）の 7 テストを追加（静的検証通過・CI 実行はプッシュ後確認）。
+
 ## [2.7.32] - 2026-12-29
 
 ### macOS 並列ループバック FTP テストサーバーの競合耐性強化（全 3 OS Core 1,023 件安定合格対応）

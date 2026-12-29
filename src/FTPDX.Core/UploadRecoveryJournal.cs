@@ -1010,7 +1010,13 @@ internal static class UploadRecoveryJournal
         Converters = { new JsonStringEnumConverter() }
     };
     private static readonly UTF8Encoding Utf8NoBom = new(false);
-    private static readonly ConcurrentDictionary<string, byte> ActiveInProcessIds = new(StringComparer.Ordinal);
+    // v2.7.33 (R2): 同一プロセス・同一接続セッション内での再取得世代を厳密区別するためのローカル claim トークン管理。
+    private static readonly object LocalClaimSync = new();
+    private static long _nextLocalClaimToken;
+    private static readonly Dictionary<string, long> ActiveInProcessClaims = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, long> LatestIssuedClaimTokens = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, long> PendingClaimReleaseRepairs = new(StringComparer.Ordinal);
+    internal static Action? OnAfterReleaseUnlockBeforeOuterFinallyForTest { get; set; }
 
     public static readonly string CurrentInstanceId = Guid.NewGuid().ToString("N");
     public static readonly int CurrentProcessId = Environment.ProcessId;
@@ -1032,13 +1038,10 @@ internal static class UploadRecoveryJournal
     private static readonly object LocalBatchScopeSync = new();
     private static int _localActiveBatchScopeCount;
     private static bool _pendingBatchFinalization;
-    // v2.7.28 (F3): ReleaseClaimStrict がロック／I/O 障害で失敗した自プロセス終了済み claim ID を記録し、
-    // 保存回復後の次回排他操作で安全に所有者欄を修復する。
-    private static readonly ConcurrentDictionary<string, byte> PendingClaimReleaseRepairIds = new(StringComparer.Ordinal);
-
     internal static int ActiveBatchScopeDepthForTest { get { lock (LocalBatchScopeSync) return _localActiveBatchScopeCount; } }
     internal static bool HasPendingBatchFinalizationForTest { get { lock (LocalBatchScopeSync) return _pendingBatchFinalization; } }
-    internal static int PendingClaimReleaseRepairCount => PendingClaimReleaseRepairIds.Count;
+    internal static int PendingClaimReleaseRepairCount { get { lock (LocalClaimSync) return PendingClaimReleaseRepairs.Count; } }
+    internal static bool IsEntryActiveInProcessForTest(string entryId) { lock (LocalClaimSync) return ActiveInProcessClaims.ContainsKey(entryId); }
     private static readonly AsyncLocal<Action<TimeSpan>?> CurrentLockWaitObserver = new();
     private static readonly AsyncLocal<Action<TimeSpan>?> CurrentJournalOpObserver = new();
     private static bool _batchBackupSeeded;
@@ -1288,17 +1291,90 @@ internal static class UploadRecoveryJournal
         }
     }
 
-    private static int RepairPendingClaimReleasesUnlocked(UploadJournalDocument doc)
+    private static bool HasAnyPendingClaimReleaseRepairs()
     {
-        if (PendingClaimReleaseRepairIds.IsEmpty) return 0;
-        var repairIds = PendingClaimReleaseRepairIds.Keys.ToArray();
-        int repaired = 0;
-        foreach (string rid in repairIds)
+        lock (LocalClaimSync) return PendingClaimReleaseRepairs.Count > 0;
+    }
+
+    private static long IssueAndMarkActiveClaimToken(string entryId)
+    {
+        long tok = Interlocked.Increment(ref _nextLocalClaimToken);
+        if (string.IsNullOrWhiteSpace(entryId)) return tok;
+        lock (LocalClaimSync)
         {
+            LatestIssuedClaimTokens[entryId] = tok;
+            ActiveInProcessClaims[entryId] = tok;
+            // v2.7.33 (R2): 新世代の所有権取得確定時に、当該エントリへの古い解除失敗予約を原子的に無効化する
+            PendingClaimReleaseRepairs.Remove(entryId);
+        }
+        return tok;
+    }
+
+    private static void CommitPendingRepairRemovals(IReadOnlyList<(string Id, long Token)> keys)
+    {
+        if (keys == null || keys.Count == 0) return;
+        lock (LocalClaimSync)
+        {
+            foreach (var (id, tok) in keys)
+            {
+                if (PendingClaimReleaseRepairs.TryGetValue(id, out long curTok) && curTok == tok)
+                {
+                    PendingClaimReleaseRepairs.Remove(id);
+                }
+            }
+        }
+    }
+
+    private static int RepairPendingClaimReleasesUnlocked(
+        UploadJournalDocument doc,
+        out List<(string Id, long Token)> repairedKeysToCommitAfterSave,
+        out List<(string Id, long Token)> obsoleteKeysToRemoveNow)
+    {
+        repairedKeysToCommitAfterSave = new List<(string Id, long Token)>();
+        obsoleteKeysToRemoveNow = new List<(string Id, long Token)>();
+        (string Id, long Token)[] snapshot;
+        lock (LocalClaimSync)
+        {
+            if (PendingClaimReleaseRepairs.Count == 0) return 0;
+            snapshot = new (string Id, long Token)[PendingClaimReleaseRepairs.Count];
+            int k = 0;
+            foreach (var kv in PendingClaimReleaseRepairs) snapshot[k++] = (kv.Key, kv.Value);
+        }
+
+        int repaired = 0;
+        foreach (var (rid, failedToken) in snapshot)
+        {
+            // v2.7.33 (R2): 現在稼働中の claim または新世代へ移行済みのエントリは絶対にディスク所有権を消去しない
+            bool skipActiveOrSuperseded = false;
+            bool isSupersededObsolete = false;
+            lock (LocalClaimSync)
+            {
+                if (ActiveInProcessClaims.TryGetValue(rid, out long activeTok))
+                {
+                    skipActiveOrSuperseded = true;
+                    if (failedToken > 0 && activeTok != failedToken)
+                    {
+                        isSupersededObsolete = true;
+                    }
+                }
+                else if (failedToken > 0 &&
+                         LatestIssuedClaimTokens.TryGetValue(rid, out long latestTok) &&
+                         latestTok > failedToken)
+                {
+                    skipActiveOrSuperseded = true;
+                    isSupersededObsolete = true;
+                }
+            }
+            if (skipActiveOrSuperseded)
+            {
+                if (isSupersededObsolete) obsoleteKeysToRemoveNow.Add((rid, failedToken));
+                continue;
+            }
+
             int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, rid, StringComparison.Ordinal));
             if (idx < 0)
             {
-                PendingClaimReleaseRepairIds.TryRemove(rid, out _);
+                obsoleteKeysToRemoveNow.Add((rid, failedToken));
                 continue;
             }
             var entry = doc.Entries[idx];
@@ -1310,10 +1386,11 @@ internal static class UploadRecoveryJournal
                 entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
                 doc.Entries[idx] = entry;
                 repaired++;
+                repairedKeysToCommitAfterSave.Add((rid, failedToken));
             }
             else
             {
-                PendingClaimReleaseRepairIds.TryRemove(rid, out _);
+                obsoleteKeysToRemoveNow.Add((rid, failedToken));
             }
         }
         return repaired;
@@ -1321,16 +1398,16 @@ internal static class UploadRecoveryJournal
 
     public static int RepairPendingClaimReleasesStrict()
     {
-        if (PendingClaimReleaseRepairIds.IsEmpty) return 0;
+        if (!HasAnyPendingClaimReleaseRepairs()) return 0;
         return ExecuteWithLock(() =>
         {
             var doc = LoadDocumentStrictUnlocked();
-            var snapshotIds = PendingClaimReleaseRepairIds.Keys.ToArray();
-            int repaired = RepairPendingClaimReleasesUnlocked(doc);
+            int repaired = RepairPendingClaimReleasesUnlocked(doc, out var repairedKeys, out var obsoleteKeys);
+            CommitPendingRepairRemovals(obsoleteKeys);
             if (repaired > 0)
             {
                 SaveDocumentStrictUnlocked(doc, forceCompactWal: true, requireDurableFlush: true);
-                foreach (string rid in snapshotIds) PendingClaimReleaseRepairIds.TryRemove(rid, out _);
+                CommitPendingRepairRemovals(repairedKeys);
             }
             return repaired;
         });
@@ -1339,16 +1416,16 @@ internal static class UploadRecoveryJournal
     private static void FinalizeBatchUnderCrossProcessLockUnlocked()
     {
         bool walExistsOnDisk = PathExistsOrThrowIfInaccessible(WalPath);
-        if (_walLineCount > 0 || walExistsOnDisk || !PendingClaimReleaseRepairIds.IsEmpty)
+        if (_walLineCount > 0 || walExistsOnDisk || HasAnyPendingClaimReleaseRepairs())
         {
             InvalidateBatchCacheUnlocked();
             var latestDoc = LoadDocumentStrictUnlocked();
-            var repairIds = PendingClaimReleaseRepairIds.Keys.ToArray();
-            int repairedClaims = RepairPendingClaimReleasesUnlocked(latestDoc);
+            int repairedClaims = RepairPendingClaimReleasesUnlocked(latestDoc, out var repairedKeys, out var obsoleteKeys);
+            CommitPendingRepairRemovals(obsoleteKeys);
             if (_walLineCount > 0 || repairedClaims > 0)
             {
                 SaveDocumentStrictUnlocked(latestDoc, forceCompactWal: true, requireDurableFlush: true);
-                foreach (string rid in repairIds) PendingClaimReleaseRepairIds.TryRemove(rid, out _);
+                CommitPendingRepairRemovals(repairedKeys);
             }
             else if (_batchSidecarPending && _batchHighestPersistedGen > 0)
             {
@@ -1514,8 +1591,29 @@ internal static class UploadRecoveryJournal
         }
     }
 
-    public static void MarkActiveInProcess(string entryId) => ActiveInProcessIds[entryId] = 1;
-    public static void UnmarkActiveInProcess(string entryId) => ActiveInProcessIds.TryRemove(entryId, out _);
+    public static void MarkActiveInProcess(string entryId) => _ = IssueAndMarkActiveClaimToken(entryId);
+
+    public static void UnmarkActiveInProcess(string entryId)
+    {
+        if (string.IsNullOrWhiteSpace(entryId)) return;
+        lock (LocalClaimSync)
+        {
+            ActiveInProcessClaims.Remove(entryId);
+        }
+    }
+
+    public static void UnmarkActiveInProcess(string entryId, long expectedClaimToken)
+    {
+        if (string.IsNullOrWhiteSpace(entryId)) return;
+        lock (LocalClaimSync)
+        {
+            if (expectedClaimToken <= 0 ||
+                (ActiveInProcessClaims.TryGetValue(entryId, out long curTok) && curTok == expectedClaimToken))
+            {
+                ActiveInProcessClaims.Remove(entryId);
+            }
+        }
+    }
 
     public static OwnerLivenessState GetOwnerLiveness(UploadJournalEntry entry)
     {
@@ -1526,7 +1624,9 @@ internal static class UploadRecoveryJournal
 
         if (string.Equals(entry.OwnerInstanceId, CurrentInstanceId, StringComparison.Ordinal))
         {
-            return ActiveInProcessIds.ContainsKey(entry.Id)
+            bool isActive;
+            lock (LocalClaimSync) isActive = ActiveInProcessClaims.ContainsKey(entry.Id);
+            return isActive
                 ? OwnerLivenessState.Live
                 : OwnerLivenessState.Dead;
         }
@@ -2124,8 +2224,17 @@ internal static class UploadRecoveryJournal
         string sessionId,
         bool allowManualReviewReevaluation,
         out UploadJournalEntry? claimed)
+        => TryClaimForRecoveryStrict(entryId, sessionId, allowManualReviewReevaluation, out claimed, out _);
+
+    public static bool TryClaimForRecoveryStrict(
+        string entryId,
+        string sessionId,
+        bool allowManualReviewReevaluation,
+        out UploadJournalEntry? claimed,
+        out long claimToken)
     {
         UploadJournalEntry? result = null;
+        long issuedToken = 0;
         bool ok = ExecuteWithLock(() =>
         {
             var doc = LoadDocumentStrictUnlocked();
@@ -2146,11 +2255,12 @@ internal static class UploadRecoveryJournal
             var stored = CloneEntry(entry);
             doc.Entries[idx] = stored;
             SaveDocumentStrictUnlocked(doc);
-            MarkActiveInProcess(stored.Id);
+            issuedToken = IssueAndMarkActiveClaimToken(stored.Id);
             result = CloneEntry(stored);
             return true;
         });
         claimed = result;
+        claimToken = issuedToken;
         return ok;
     }
 
@@ -2203,9 +2313,23 @@ internal static class UploadRecoveryJournal
         string? expectedResourceKey = null,
         string? expectedUpdatedAtUtc = null,
         IReadOnlyList<string>? requiredAuxiliaryCandidates = null)
+        => TryClaimForManualResolutionWithTokenStrict(
+            entryId, sessionId, out claimed, out rejectReason, out _,
+            expectedResourceKey, expectedUpdatedAtUtc, requiredAuxiliaryCandidates);
+
+    public static bool TryClaimForManualResolutionWithTokenStrict(
+        string entryId,
+        string sessionId,
+        out UploadJournalEntry? claimed,
+        out string rejectReason,
+        out long claimToken,
+        string? expectedResourceKey = null,
+        string? expectedUpdatedAtUtc = null,
+        IReadOnlyList<string>? requiredAuxiliaryCandidates = null)
     {
         UploadJournalEntry? result = null;
         string reason = "";
+        long issuedToken = 0;
         bool ok = ExecuteWithLock(() =>
         {
             var doc = LoadDocumentStrictUnlocked();
@@ -2258,65 +2382,129 @@ internal static class UploadRecoveryJournal
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
             doc.Entries[idx] = entry;
             SaveDocumentStrictUnlocked(doc);
-            MarkActiveInProcess(entry.Id);
+            issuedToken = IssueAndMarkActiveClaimToken(entry.Id);
             result = entry;
             return true;
         });
         claimed = result;
         rejectReason = reason;
+        claimToken = issuedToken;
         return ok;
     }
 
     public static void ReleaseClaimStrict(string entryId)
+        => ReleaseClaimStrict(entryId, expectedClaimToken: null);
+
+    public static void ReleaseClaimStrict(string entryId, long? expectedClaimToken)
     {
+        long tokenToRelease = expectedClaimToken ?? 0;
+        if (tokenToRelease <= 0 && !string.IsNullOrWhiteSpace(entryId))
+        {
+            lock (LocalClaimSync)
+            {
+                if (!ActiveInProcessClaims.TryGetValue(entryId, out tokenToRelease))
+                {
+                    LatestIssuedClaimTokens.TryGetValue(entryId, out tokenToRelease);
+                }
+            }
+        }
+
         try
         {
             ExecuteWithLock(() =>
             {
-                var doc = LoadDocumentStrictUnlocked();
-                bool modified = false;
-                int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, entryId, StringComparison.Ordinal));
-                if (idx >= 0)
+                // v2.7.33 (R2): 外部ロック取得前に別スレッドが同一エントリを新世代で再取得していた場合、
+                // 古い claim からの遅延 Release は新 claim のディスク所有権・active 状態を一切触らない。
+                bool isStaleRelease = false;
+                if (tokenToRelease > 0 && !string.IsNullOrWhiteSpace(entryId))
                 {
-                    var entry = doc.Entries[idx];
-                    if (string.Equals(entry.OwnerInstanceId, CurrentInstanceId, StringComparison.Ordinal))
+                    lock (LocalClaimSync)
                     {
-                        entry.OwnerInstanceId = "";
-                        entry.OwnerProcessId = 0;
-                        entry.OwnerProcessStartUtcTicks = 0;
-                        entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
-                        doc.Entries[idx] = entry;
-                        modified = true;
+                        if (LatestIssuedClaimTokens.TryGetValue(entryId, out long latestTok) && latestTok > tokenToRelease)
+                        {
+                            isStaleRelease = true;
+                        }
                     }
                 }
-                var pendingRepairIds = PendingClaimReleaseRepairIds.Keys.ToArray();
-                int extraRepaired = RepairPendingClaimReleasesUnlocked(doc);
+
+                var doc = LoadDocumentStrictUnlocked();
+                bool modified = false;
+                if (!isStaleRelease && !string.IsNullOrWhiteSpace(entryId))
+                {
+                    int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, entryId, StringComparison.Ordinal));
+                    if (idx >= 0)
+                    {
+                        var entry = doc.Entries[idx];
+                        if (string.Equals(entry.OwnerInstanceId, CurrentInstanceId, StringComparison.Ordinal))
+                        {
+                            entry.OwnerInstanceId = "";
+                            entry.OwnerProcessId = 0;
+                            entry.OwnerProcessStartUtcTicks = 0;
+                            entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
+                            doc.Entries[idx] = entry;
+                            modified = true;
+                        }
+                    }
+                }
+
+                int extraRepaired = RepairPendingClaimReleasesUnlocked(doc, out var repairedKeys, out var obsoleteKeys);
+                CommitPendingRepairRemovals(obsoleteKeys);
                 if (modified || extraRepaired > 0)
                 {
                     SaveDocumentStrictUnlocked(doc);
+                    CommitPendingRepairRemovals(repairedKeys);
                 }
-                PendingClaimReleaseRepairIds.TryRemove(entryId, out _);
-                foreach (string rid in pendingRepairIds) PendingClaimReleaseRepairIds.TryRemove(rid, out _);
-                UnmarkActiveInProcess(entryId);
+
+                if (!isStaleRelease && !string.IsNullOrWhiteSpace(entryId))
+                {
+                    lock (LocalClaimSync)
+                    {
+                        if (PendingClaimReleaseRepairs.TryGetValue(entryId, out long pendTok) &&
+                            (tokenToRelease <= 0 || pendTok <= tokenToRelease))
+                        {
+                            PendingClaimReleaseRepairs.Remove(entryId);
+                        }
+                        if (tokenToRelease <= 0 ||
+                            (ActiveInProcessClaims.TryGetValue(entryId, out long curTok) && curTok == tokenToRelease))
+                        {
+                            ActiveInProcessClaims.Remove(entryId);
+                        }
+                    }
+                }
                 return true;
             });
+
+            OnAfterReleaseUnlockBeforeOuterFinallyForTest?.Invoke();
         }
         catch
         {
             if (!string.IsNullOrWhiteSpace(entryId))
             {
-                PendingClaimReleaseRepairIds[entryId] = 1;
+                lock (LocalClaimSync)
+                {
+                    bool supersededByNewerClaim = tokenToRelease > 0 &&
+                        LatestIssuedClaimTokens.TryGetValue(entryId, out long latestTok) &&
+                        latestTok > tokenToRelease;
+                    if (!supersededByNewerClaim)
+                    {
+                        PendingClaimReleaseRepairs[entryId] = tokenToRelease;
+                    }
+                }
             }
             throw;
         }
         finally
         {
-            UnmarkActiveInProcess(entryId);
+            UnmarkActiveInProcess(entryId, tokenToRelease);
         }
     }
 
     public static void RegisterNewStrict(UploadJournalEntry entry)
+        => RegisterNewStrict(entry, out _);
+
+    public static void RegisterNewStrict(UploadJournalEntry entry, out long claimToken)
     {
+        long issuedToken = 0;
         ExecuteWithLock(() =>
         {
             var doc = LoadDocumentStrictUnlocked();
@@ -2360,9 +2548,10 @@ internal static class UploadRecoveryJournal
             {
                 SaveDocumentStrictUnlocked(doc, forceCompactWal: true);
             }
-            MarkActiveInProcess(entry.Id);
+            issuedToken = IssueAndMarkActiveClaimToken(entry.Id);
             return true;
         });
+        claimToken = issuedToken;
     }
 
     /// <summary>
@@ -2381,13 +2570,22 @@ internal static class UploadRecoveryJournal
         string priorPreservedEntryId,
         string expectedManifestPath,
         string expectedManifestSha256)
+        => RegisterNewReplacingPreservedReuploadStrict(newEntry, priorPreservedEntryId, expectedManifestPath, expectedManifestSha256, out _);
+
+    public static void RegisterNewReplacingPreservedReuploadStrict(
+        UploadJournalEntry newEntry,
+        string priorPreservedEntryId,
+        string expectedManifestPath,
+        string expectedManifestSha256,
+        out long claimToken)
     {
         if (string.IsNullOrWhiteSpace(priorPreservedEntryId))
         {
-            RegisterNewStrict(newEntry);
+            RegisterNewStrict(newEntry, out claimToken);
             return;
         }
 
+        long issuedToken = 0;
         ExecuteWithLock(() =>
         {
             var doc = LoadDocumentStrictUnlocked();
@@ -2462,10 +2660,15 @@ internal static class UploadRecoveryJournal
             }
             // 原子的置換は必ず WAL バイパスでフル保存・即時永続化する
             SaveDocumentStrictUnlocked(doc, forceCompactWal: true);
-            UnmarkActiveInProcess(priorPreservedEntryId);
-            MarkActiveInProcess(newEntry.Id);
+            lock (LocalClaimSync)
+            {
+                ActiveInProcessClaims.Remove(priorPreservedEntryId);
+                PendingClaimReleaseRepairs.Remove(priorPreservedEntryId);
+            }
+            issuedToken = IssueAndMarkActiveClaimToken(newEntry.Id);
             return true;
         });
+        claimToken = issuedToken;
     }
 
     /// <summary>
@@ -2825,7 +3028,11 @@ internal static class UploadRecoveryJournal
                     SaveDocumentStrictUnlocked(doc, forceCompactWal: true);
                 }
             }
-            UnmarkActiveInProcess(entryId);
+            lock (LocalClaimSync)
+            {
+                ActiveInProcessClaims.Remove(entryId);
+                PendingClaimReleaseRepairs.Remove(entryId);
+            }
             return true;
         });
     }
@@ -4743,14 +4950,15 @@ internal static class UploadRecoveryJournal
                     }
                 }
                 var doc = LoadDocumentStrictUnlocked();
-                if (!PendingClaimReleaseRepairIds.IsEmpty)
+                if (HasAnyPendingClaimReleaseRepairs())
                 {
-                    var repairIds = PendingClaimReleaseRepairIds.Keys.ToArray();
-                    if (RepairPendingClaimReleasesUnlocked(doc) > 0)
+                    int repCount = RepairPendingClaimReleasesUnlocked(doc, out var repairedKeys, out var obsoleteKeys);
+                    CommitPendingRepairRemovals(obsoleteKeys);
+                    if (repCount > 0)
                     {
                         SaveDocumentStrictUnlocked(doc, forceCompactWal: true, requireDurableFlush: true);
+                        CommitPendingRepairRemovals(repairedKeys);
                     }
-                    foreach (string rid in repairIds) PendingClaimReleaseRepairIds.TryRemove(rid, out _);
                 }
                 bool migrated = _lastLoadPerformedMigration;
                 _lastLoadPerformedMigration = false;

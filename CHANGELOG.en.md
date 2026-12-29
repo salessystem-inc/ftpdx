@@ -1,3 +1,19 @@
+## [2.7.33] - 2026-12-29
+
+### Resolve All v2.7.32 Deep Review Findings (R2, R1 P2x2 + O1, O2) & Expand Regression Tests
+- **R2 (P2) Generation-Scoped Claim Token Management for Release, Repair & Reclaim (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - Replaced entry-ID-only active/pending repair maps with monotonic per-claim tokens (`ActiveInProcessClaims`, `LatestIssuedClaimTokens`, `PendingClaimReleaseRepairs` under `LocalClaimSync`) while preserving full Journal Schema 14 / Schema 13 compatibility.
+  - Re-claim (`TryClaimForRecoveryStrict`, `TryClaimForManualResolutionWithTokenStrict`, `RegisterNewStrict`, `RegisterNewReplacingPreservedReuploadStrict`) atomically invalidates stale pending repairs after durable save and returns the new `claimToken`.
+  - `RepairPendingClaimReleasesUnlocked` skips active or superseded claims and removes only token-matched entries after durable save; `ReleaseClaimStrict(entryId, expectedClaimToken)` and `UnmarkActiveInProcess(entryId, expectedClaimToken)` protect active re-claims from delayed old releases and delayed outer `finally` blocks across all engine callers.
+- **R1 (P2) Propagate Common Journal Stop From Post-Publish Defer + Release Fault to Pool (`TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - Linked `ExecuteJobsAsync`'s `dispatchStopCts` directly into `RunManagedWorkerPoolWithSlotAsync` via `externalDispatchStopToken` and `externalJournalFatalStateProvider` (kept separate from in-flight mutation `ct`).
+  - Propagated `postCommitJournalKind` through `deferredReverifyRequested` and `AbortedByLimitForRequeue` returns, and reordered pool post-job handling so fatal stops (`IsAuthFatal`, `IsSecurityRejected`, `IsJournalFatal`, external stop) take precedence over `DeferForReverify` and `RequeueJob`.
+- **O1 (Supplement) Propagate `PublishedToMain` Stage From Resume-From-TEMP Deferrals (`AutoRecovery2Engine.cs` / `FtpTransferEngine.cs`)**:
+  - Added `ReuploadPreRecoveryResult.PublishedToMain` so only confirmed post-swap resume deferrals advance `UploadJobRemoteStage` to `PublishedPendingVerify`.
+- **O2 (Supplement) Separate Download Start Lock Failure From Post-Download Ownership Finalization Failure (`FtpTransferEngine.cs` / `MainForm.cs` / `MainWindow.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - Added `TransferResult.DownloadOwnershipStartFailed` and `msg.transfer_download_ownership_start_blocked` (JA/EN) so start-time lock failures never display the post-download "files saved" warning.
+- **Tests (1,023 -> 1,030 Core Tests)**: Added 7 regression tests covering R2 (T01–T04), R1 (T06–T07), O1 (T11), and O2/F4 overlapping scopes (T12–T13) in `Schema13UpgradeCompatibilityTests.cs`.
+
 ## [2.7.32] - 2026-12-29
 
 ### Harden Loopback FTP Test Server Against Concurrent Rename Races on macOS (3-OS Core 1,023 Full Pass)

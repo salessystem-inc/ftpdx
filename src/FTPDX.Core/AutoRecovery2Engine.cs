@@ -77,7 +77,8 @@ public sealed record ReuploadPreRecoveryResult(
     string? Detail = null,
     long VerifiedPublishedBytes = -1L,
     string? ReadyTempRemotePath = null,
-    string? ResumedJournalEntryId = null);
+    string? ResumedJournalEntryId = null,
+    bool PublishedToMain = false);
 
 /// <summary>
 /// v2.3.0: 528ファイル中断・再アップロード事象で判明した Unknown 状態の原因を 16 分類で構造化する。

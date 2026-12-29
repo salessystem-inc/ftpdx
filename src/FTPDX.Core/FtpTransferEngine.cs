@@ -779,7 +779,8 @@ public record TransferResult(
     int PostTransmissionUncertainCount = 0,
     int PublishedPendingVerifyCount = 0,
     bool DownloadOwnershipFinalizationFailed = false,
-    string? DownloadOwnershipFinalizationError = null);
+    string? DownloadOwnershipFinalizationError = null,
+    bool DownloadOwnershipStartFailed = false);
 
 public enum UploadJobRemoteStage
 {
@@ -12841,7 +12842,7 @@ public class FtpTransferEngine : IAsyncDisposable
         bool isFromCurrentTransferJob = !string.IsNullOrWhiteSpace(currentJobExecutionId) &&
             !string.IsNullOrWhiteSpace(blocker.OriginJobId) &&
             string.Equals(blocker.OriginJobId, currentJobExecutionId, StringComparison.Ordinal);
-        if (!UploadRecoveryJournal.TryClaimForRecoveryStrict(blocker.Id, activeSessionId, allowManualReeval, out var claimed) || claimed == null)
+        if (!UploadRecoveryJournal.TryClaimForRecoveryStrict(blocker.Id, activeSessionId, allowManualReeval, out var claimed, out long reuploadClaimToken) || claimed == null)
         {
             return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.StillBlocked), null);
         }
@@ -13039,7 +13040,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                             DateTime nextDueBkPost = DateTime.UtcNow.AddSeconds(2);
                                             claimed.NextReverifyAfterUtc = nextDueBkPost.ToString("O");
                                             UploadRecoveryJournal.UpsertStrict(claimed);
-                                            return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.TransientDeferred, nextDueBkPost, $"公開切替後の PC バックアップ再取得が一時障害({bkPostRes.Status})のため再待機"), null);
+                                            return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.TransientDeferred, nextDueBkPost, $"公開切替後の PC バックアップ再取得が一時障害({bkPostRes.Status})のため再待機", PublishedToMain: true), null);
                                         }
                                         if (!(bkPostRes.Status == LocalBackupRecoveryStatus.MatchedOriginal && recOps.VerifyLocalBackupIntact(claimed)))
                                         {
@@ -13195,7 +13196,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                 DateTime deferPub = DateTime.UtcNow.AddSeconds(2);
                                 claimed.NextReverifyAfterUtc = deferPub.ToString("O");
                                 UploadRecoveryJournal.UpsertStrict(claimed);
-                                return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.TransientDeferred, deferPub, "再開切替後の公開確認が未確定のため再待機"), null);
+                                return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.TransientDeferred, deferPub, "再開切替後の公開確認が未確定のため再待機", PublishedToMain: true), null);
                             }
                             catch (OperationCanceledException) when (userCt.IsCancellationRequested) { throw; }
                             catch (Exception resumeEx) when (!IsSessionFatalAuthOrSecurityException(resumeEx))
@@ -13204,7 +13205,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                 claimed.NextReverifyAfterUtc = deferErr.ToString("O");
                                 UploadRecoveryJournal.UpsertStrict(claimed);
                                 log($"[Auto-Recovery 3.0 工程再開一時待機] TEMP からの最終切替で一時エラーが発生したため遅延再検証へ戻します: {remotePath} ({resumeEx.Message})");
-                                return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.TransientDeferred, deferErr, resumeEx.Message), null);
+                                return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.TransientDeferred, deferErr, resumeEx.Message, PublishedToMain: claimed.State == UploadJournalState.Swapped), null);
                             }
                         }
                     }
@@ -13330,7 +13331,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             if (!removed && !handedOffClaimToUpload)
             {
-                UploadRecoveryJournal.ReleaseClaimStrict(claimed.Id);
+                UploadRecoveryJournal.ReleaseClaimStrict(claimed.Id, reuploadClaimToken);
             }
         }
     }
@@ -13559,7 +13560,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     continue;
                 }
 
-                if (!UploadRecoveryJournal.TryClaimForRecoveryStrict(cand.Id, activeSessionId, isPriorManual && IsEligibleManualReview(cand), out var entry) || entry == null)
+                if (!UploadRecoveryJournal.TryClaimForRecoveryStrict(cand.Id, activeSessionId, isPriorManual && IsEligibleManualReview(cand), out var entry, out long bgClaimToken) || entry == null)
                 {
                     dispTracker.Set(cand.Id, AutoRecovery3EntryDisposition.InProgressOtherProcess, markEvaluated: false);
                     continue;
@@ -13666,7 +13667,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     if (entryRemoved) bgResolvedCnt++;
                     else
                     {
-                        UploadRecoveryJournal.ReleaseClaimStrict(entry.Id);
+                        UploadRecoveryJournal.ReleaseClaimStrict(entry.Id, bgClaimToken);
                     }
                 }
             }
@@ -16442,11 +16443,12 @@ public class FtpTransferEngine : IAsyncDisposable
             throw new InvalidOperationException("復元元となる候補ファイルを選択してください。");
         }
 
-        if (!UploadRecoveryJournal.TryClaimForManualResolutionStrict(
+        if (!UploadRecoveryJournal.TryClaimForManualResolutionWithTokenStrict(
                 entryId,
                 activeSessionId,
                 out var entry,
                 out string rejectReason,
+                out long manualClaimToken,
                 expectedResourceKey: activeResourceKey,
                 expectedUpdatedAtUtc: expectedUpdatedAtUtc,
                 requiredAuxiliaryCandidates: new[] { candidateRemotePath }) || entry == null)
@@ -16580,7 +16582,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         finally
         {
-            if (!removed) UploadRecoveryJournal.ReleaseClaimStrict(entry.Id);
+            if (!removed) UploadRecoveryJournal.ReleaseClaimStrict(entry.Id, manualClaimToken);
         }
     }
 
@@ -16599,11 +16601,12 @@ public class FtpTransferEngine : IAsyncDisposable
             throw new InvalidOperationException("削除対象となる補助候補ファイルを選択してください。");
         }
 
-        if (!UploadRecoveryJournal.TryClaimForManualResolutionStrict(
+        if (!UploadRecoveryJournal.TryClaimForManualResolutionWithTokenStrict(
                 entryId,
                 _activeSessionId,
                 out var entry,
                 out string rejectReason,
+                out long manualClaimToken,
                 expectedResourceKey: ActiveResourceKey,
                 expectedUpdatedAtUtc: expectedUpdatedAtUtc,
                 requiredAuxiliaryCandidates: new[] { candidateRemotePath }) || entry == null)
@@ -16649,7 +16652,7 @@ public class FtpTransferEngine : IAsyncDisposable
         finally
         {
             if (client != null) try { await client.DisposeAsync(); } catch { }
-            if (!removed) UploadRecoveryJournal.ReleaseClaimStrict(entry.Id);
+            if (!removed) UploadRecoveryJournal.ReleaseClaimStrict(entry.Id, manualClaimToken);
         }
     }
 
@@ -16668,11 +16671,12 @@ public class FtpTransferEngine : IAsyncDisposable
             .Distinct(StringComparer.Ordinal)
             .ToList();
 
-        if (!UploadRecoveryJournal.TryClaimForManualResolutionStrict(
+        if (!UploadRecoveryJournal.TryClaimForManualResolutionWithTokenStrict(
                 entryId,
                 _activeSessionId,
                 out var entry,
                 out string rejectReason,
+                out long manualClaimToken,
                 expectedResourceKey: ActiveResourceKey,
                 expectedUpdatedAtUtc: expectedUpdatedAtUtc,
                 requiredAuxiliaryCandidates: normalizedDeletes) || entry == null)
@@ -16721,7 +16725,7 @@ public class FtpTransferEngine : IAsyncDisposable
         finally
         {
             if (client != null) try { await client.DisposeAsync(); } catch { }
-            if (!removed) UploadRecoveryJournal.ReleaseClaimStrict(entry.Id);
+            if (!removed) UploadRecoveryJournal.ReleaseClaimStrict(entry.Id, manualClaimToken);
         }
     }
 
@@ -16734,11 +16738,12 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         EnsureNotReadOnlyOrThrow("手動復旧（すべて保持・ロック解除）");
         var info = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
-        if (!UploadRecoveryJournal.TryClaimForManualResolutionStrict(
+        if (!UploadRecoveryJournal.TryClaimForManualResolutionWithTokenStrict(
                 entryId,
                 _activeSessionId,
                 out var entry,
                 out string rejectReason,
+                out long manualClaimToken,
                 expectedResourceKey: ActiveResourceKey,
                 expectedUpdatedAtUtc: expectedUpdatedAtUtc) || entry == null)
         {
@@ -16772,7 +16777,7 @@ public class FtpTransferEngine : IAsyncDisposable
         finally
         {
             if (client != null) try { await client.DisposeAsync(); } catch { }
-            if (!removed) UploadRecoveryJournal.ReleaseClaimStrict(entry.Id);
+            if (!removed) UploadRecoveryJournal.ReleaseClaimStrict(entry.Id, manualClaimToken);
         }
     }
 
@@ -16819,11 +16824,12 @@ public class FtpTransferEngine : IAsyncDisposable
         CancellationToken ct,
         string? expectedUpdatedAtUtc = null)
     {
-        if (!UploadRecoveryJournal.TryClaimForManualResolutionStrict(
+        if (!UploadRecoveryJournal.TryClaimForManualResolutionWithTokenStrict(
                 entryId,
                 activeSessionId,
                 out var entry,
                 out string rejectReason,
+                out long manualClaimToken,
                 expectedResourceKey: activeResourceKey,
                 expectedUpdatedAtUtc: expectedUpdatedAtUtc) || entry == null)
         {
@@ -16869,7 +16875,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         finally
         {
-            if (!removed) UploadRecoveryJournal.ReleaseClaimStrict(entry.Id);
+            if (!removed) UploadRecoveryJournal.ReleaseClaimStrict(entry.Id, manualClaimToken);
         }
     }
 
@@ -21364,7 +21370,8 @@ public class FtpTransferEngine : IAsyncDisposable
             DownloadOwnershipFinalizationFailed = firstPass.DownloadOwnershipFinalizationFailed || retryPass.DownloadOwnershipFinalizationFailed,
             DownloadOwnershipFinalizationError = !string.IsNullOrWhiteSpace(retryPass.DownloadOwnershipFinalizationError)
                 ? retryPass.DownloadOwnershipFinalizationError
-                : firstPass.DownloadOwnershipFinalizationError
+                : firstPass.DownloadOwnershipFinalizationError,
+            DownloadOwnershipStartFailed = firstPass.DownloadOwnershipStartFailed || retryPass.DownloadOwnershipStartFailed
         };
     }
 
@@ -26693,17 +26700,19 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         SyncLocalBackupMetadataToJournal(existingFileStaged: false);
+        long journalClaimToken;
         if (preservedHandover != null && !string.IsNullOrWhiteSpace(preservedHandover.PriorPreservedEntryId))
         {
             UploadRecoveryJournal.RegisterNewReplacingPreservedReuploadStrict(
                 journal,
                 preservedHandover.PriorPreservedEntryId,
                 preservedHandover.ManifestPath,
-                preservedHandover.ManifestSha256);
+                preservedHandover.ManifestSha256,
+                out journalClaimToken);
         }
         else
         {
-            UploadRecoveryJournal.RegisterNewStrict(journal);
+            UploadRecoveryJournal.RegisterNewStrict(journal, out journalClaimToken);
         }
         bool needsTempCleanup = true;
         bool journalRemoved = false;
@@ -28792,7 +28801,7 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 try
                 {
-                    UploadRecoveryJournal.ReleaseClaimStrict(journal.Id);
+                    UploadRecoveryJournal.ReleaseClaimStrict(journal.Id, journalClaimToken);
                 }
                 catch (Exception relEx)
                 {
@@ -28801,13 +28810,13 @@ public class FtpTransferEngine : IAsyncDisposable
                         : JournalLoadFailureKind.IoOrPermissionError;
                     string relMsg = $"復旧ジャーナル所有権解放失敗({journal.Id}): {relEx.Message}";
                     log($"[復旧ジャーナル所有解放警告・分類={relKind}] {relMsg}");
-                    UploadRecoveryJournal.UnmarkActiveInProcess(journal.Id);
+                    UploadRecoveryJournal.UnmarkActiveInProcess(journal.Id, journalClaimToken);
                     ops.OnPostCommitJournalFault?.Invoke(relKind, relMsg);
                 }
             }
             else
             {
-                UploadRecoveryJournal.UnmarkActiveInProcess(journal.Id);
+                UploadRecoveryJournal.UnmarkActiveInProcess(journal.Id, journalClaimToken);
             }
         }
     }
@@ -31070,6 +31079,7 @@ public class FtpTransferEngine : IAsyncDisposable
         string? journalFatalMessage = null;
         string? batchScopeDisposeJournalError = null;
         JournalLoadFailureKind batchScopeDisposeJournalKind = JournalLoadFailureKind.None;
+        bool downloadOwnershipStartFailed = false;
         bool downloadOwnershipFinalizationFailed = false;
         string? downloadOwnershipFinalizationError = null;
 
@@ -31565,7 +31575,7 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch (Exception dlBeginEx)
             {
-                downloadOwnershipFinalizationFailed = true;
+                downloadOwnershipStartFailed = true;
                 downloadOwnershipFinalizationError = $"ダウンロード所有管理記録のバッチ開始ロックに失敗しました: {dlBeginEx.Message}";
                 try { dispatchStopCts.Cancel(); } catch { }
                 try { pipelineProducerCts?.Cancel(); } catch { }
@@ -31576,7 +31586,7 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        if (Volatile.Read(ref journalFatalFlag) == 0 && !downloadOwnershipFinalizationFailed)
+        if (Volatile.Read(ref journalFatalFlag) == 0 && !downloadOwnershipStartFailed)
         using (perfMonitor.MeasurePhase(TransferPhaseKind.FileTransfer))
         transferPoolSummary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<(int Index, TransferJob Job), IRemoteStorageClient>(
             jobReader: activeJobReader,
@@ -31729,12 +31739,16 @@ public class FtpTransferEngine : IAsyncDisposable
                                 JournalFatalMessage: journalFatalMessage,
                                 JournalFailureKind: (JournalLoadFailureKind)Volatile.Read(ref journalFatalKindInt));
                         }
+                        bool hasRequeuePostCommitFault = postCommitJournalKind != JournalLoadFailureKind.None;
                         jobStates[jobIndex] = JobLifecycleState.Pending;
                         return new WorkerJobResult<IRemoteStorageClient>(
                             UpdatedClient: clientSlot.Current,
                             CompletedForRampUp: false,
                             IsAuthFatal: false,
-                            RequeueJob: true);
+                            RequeueJob: !hasRequeuePostCommitFault,
+                            IsJournalFatal: hasRequeuePostCommitFault,
+                            JournalFatalMessage: hasRequeuePostCommitFault ? postCommitJournalMsg : null,
+                            JournalFailureKind: postCommitJournalKind);
                     }
                     // v2.3.5: 初回リースは ExecuteWithRetryDetailedAsync の attempt 0 へ所有権移管し、
                     // どの例外経路でも再接続・次試行の前に必ず確定／解放させて Half-Open 自己デッドロックを根絶する。
@@ -32378,6 +32392,10 @@ public class FtpTransferEngine : IAsyncDisposable
                                             }
                                             if (preRecRes.Outcome == ReuploadPreRecoveryOutcome.TransientDeferred)
                                             {
+                                                if (preRecRes.PublishedToMain)
+                                                {
+                                                    AdvanceJobRemoteStage(jobIndex, UploadJobRemoteStage.PublishedPendingVerify);
+                                                }
                                                 deferredReverifyRequested = true;
                                                 deferredReverifyUntilUtc = preRecRes.NextReverifyAfterUtc;
                                                 return;
@@ -32853,16 +32871,20 @@ public class FtpTransferEngine : IAsyncDisposable
 
                     if (deferredReverifyRequested)
                     {
-                        // v2.3.7 (P2-07) / v2.7.0 (P1-03) / v2.7.1: 遅延再検証キューへ投入し、
-                        // ワーカーを停止せず他ファイルの転送を継続しつつ通信回復後に自動復旧を再開する。
+                        // v2.7.33 (R1): 公開後確認の遅延再検証 (TransientDeferred) と ReleaseClaim 等の
+                        // post-commit ジャーナル障害が同時に発生した場合は、IsJournalFatal を確実に pool へ伝播する。
+                        bool hasDeferredPostCommitFault = postCommitJournalKind != JournalLoadFailureKind.None;
                         jobStates[jobIndex] = JobLifecycleState.Pending;
                         return new WorkerJobResult<IRemoteStorageClient>(
                             UpdatedClient: clientSlot.Current,
                             CompletedForRampUp: false,
                             IsAuthFatal: false,
                             RequeueJob: false,
-                            DeferForReverify: true,
-                            DeferReverifyUntilUtc: deferredReverifyUntilUtc);
+                            DeferForReverify: !hasDeferredPostCommitFault,
+                            DeferReverifyUntilUtc: hasDeferredPostCommitFault ? null : deferredReverifyUntilUtc,
+                            IsJournalFatal: hasDeferredPostCommitFault,
+                            JournalFatalMessage: hasDeferredPostCommitFault ? postCommitJournalMsg : null,
+                            JournalFailureKind: postCommitJournalKind);
                     }
 
                     if (success)
@@ -33274,7 +33296,12 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
             },
             onDeferredQueueCountChanged: cnt => Interlocked.Exchange(ref liveDeferredQueueCount, cnt),
-            onJournalFatal: (jKind, jMsg) => SignalCommonJournalStop(jKind, jMsg));
+            onJournalFatal: (jKind, jMsg) => SignalCommonJournalStop(jKind, jMsg),
+            externalDispatchStopToken: dispatchStopCts.Token,
+            externalJournalFatalStateProvider: () => (
+                Volatile.Read(ref journalFatalFlag) != 0,
+                (JournalLoadFailureKind)Volatile.Read(ref journalFatalKindInt),
+                journalFatalMessage));
         }
         finally
         {
@@ -33564,7 +33591,8 @@ public class FtpTransferEngine : IAsyncDisposable
             PostTransmissionUncertainCount: midTransferJournalBlocked ? postTransmissionUncertainCount : 0,
             PublishedPendingVerifyCount: midTransferJournalBlocked ? publishedPendingVerifyCount : 0,
             DownloadOwnershipFinalizationFailed: downloadOwnershipFinalizationFailed,
-            DownloadOwnershipFinalizationError: downloadOwnershipFinalizationError);
+            DownloadOwnershipFinalizationError: downloadOwnershipFinalizationError,
+            DownloadOwnershipStartFailed: downloadOwnershipStartFailed);
     }
 
     /// <summary>

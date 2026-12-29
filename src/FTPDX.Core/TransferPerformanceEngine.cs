@@ -1540,7 +1540,9 @@ public sealed class AutoTurboConcurrencyController
         TimeSpan? maxPerJobDeferredWait = null,
         Func<DateTime>? utcNowProvider = null,
         Action<int>? onDeferredQueueCountChanged = null,
-        Action<JournalLoadFailureKind, string>? onJournalFatal = null) where TClient : class
+        Action<JournalLoadFailureKind, string>? onJournalFatal = null,
+        CancellationToken externalDispatchStopToken = default,
+        Func<(bool Active, JournalLoadFailureKind Kind, string? Message)>? externalJournalFatalStateProvider = null) where TClient : class
     {
         var requeue = new ConcurrentQueue<TJob>();
         // BUILD-02 (v2.3.8): remainingJobs をローカル関数より前に必ず宣言する
@@ -1692,12 +1694,29 @@ public sealed class AutoTurboConcurrencyController
         // v2.7.26 (N4): 認証失敗・セキュリティ拒否・共通ジャーナル障害の発生時に、
         // 空チャネル待機・スロットル待機・遅延待機中の全ワーカーを即座に起床させ新規ジョブ投入を停止する専用トークン。
         // 既にリモート変更へ入った処理 (processJobAsync へ渡す ct) とは分離する。
-        using var stopNewDispatchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var stopNewDispatchCts = externalDispatchStopToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(ct, externalDispatchStopToken)
+            : CancellationTokenSource.CreateLinkedTokenSource(ct);
         var dispatchCt = stopNewDispatchCts.Token;
+        void SyncExternalJournalFatalStateIfActive()
+        {
+            if (externalJournalFatalStateProvider == null) return;
+            var ext = externalJournalFatalStateProvider();
+            if (ext.Active)
+            {
+                Interlocked.CompareExchange(ref journalFatalMessage, ext.Message ?? "復旧ジャーナルの共通障害により新規転送を保留しました。", null);
+                if (Interlocked.Exchange(ref journalFatalFlag, 1) == 0)
+                {
+                    Volatile.Write(ref journalFatalKindInt, (int)ext.Kind);
+                    try { stopNewDispatchCts.Cancel(); } catch { }
+                }
+            }
+        }
         bool IsFatalStopSignaled()
             => Volatile.Read(ref authFailedFlag) != 0 ||
                Volatile.Read(ref securityRejectedFlag) != 0 ||
-               Volatile.Read(ref journalFatalFlag) != 0;
+               Volatile.Read(ref journalFatalFlag) != 0 ||
+               externalDispatchStopToken.IsCancellationRequested;
         void SignalStopNewDispatch()
         {
             try { stopNewDispatchCts.Cancel(); } catch { }
@@ -2144,7 +2163,7 @@ public sealed class AutoTurboConcurrencyController
                     try
                     {
                         jobRes = await processJobAsync(wid, clientSlot, job, ct);
-                        shouldEvalOnCompletion = jobRes.CompletedForRampUp && !jobRes.RequeueJob && !jobRes.IsAuthFatal && !jobRes.IsSecurityRejected;
+                        shouldEvalOnCompletion = jobRes.CompletedForRampUp && !jobRes.RequeueJob && !jobRes.IsAuthFatal && !jobRes.IsSecurityRejected && !jobRes.IsJournalFatal && !externalDispatchStopToken.IsCancellationRequested;
                         if (shouldEvalOnCompletion && (controller != null || onEvaluateManualCompression != null || onEvaluateManualCompressionWithRemaining != null))
                         {
                             // P2-02 (v1.6.4) / P2-04 (v1.7.2): Auto-Turbo 有効時・手動並列 Auto-Compression 有効時の双方でジョブ完了直後に評価
@@ -2160,20 +2179,8 @@ public sealed class AutoTurboConcurrencyController
                         await clientSlot.ReplaceAsync(jobRes.UpdatedClient, CancellationToken.None);
                     }
 
-                    if (jobRes.DeferForReverify)
-                    {
-                        // v2.3.7 (P2-07): 遅延再検証キューへ退避し、ワーカーは停止せず他の正常ファイルの転送を即座に継続する
-                        TryScheduleDeferredReverify(job, jobRes.DeferReverifyUntilUtc);
-                        continue;
-                    }
-
-                    if (jobRes.RequeueJob)
-                    {
-                        requeue.Enqueue(job);
-                        Interlocked.Increment(ref remainingJobs);
-                        break;
-                    }
-
+                    // v2.7.33 (R1): 共通致命停止 (認証・セキュリティ・共通ジャーナル障害・外部停止通知) は
+                    // DeferForReverify / RequeueJob より必ず優先して判定し、全待機ワーカーを即時起床させる。
                     if (jobRes.IsAuthFatal)
                     {
                         Interlocked.CompareExchange(ref authFailureMessage, jobRes.AuthFatalMessage ?? "認証エラー(530)を検知しました。", null);
@@ -2205,6 +2212,27 @@ public sealed class AutoTurboConcurrencyController
                             SignalStopNewDispatch();
                             onJournalFatal?.Invoke(jobRes.JournalFailureKind, jobRes.JournalFatalMessage ?? "復旧ジャーナルの共通障害により新規転送を保留しました。");
                         }
+                        break;
+                    }
+
+                    if (externalDispatchStopToken.IsCancellationRequested)
+                    {
+                        SyncExternalJournalFatalStateIfActive();
+                        SignalStopNewDispatch();
+                        break;
+                    }
+
+                    if (jobRes.DeferForReverify)
+                    {
+                        // v2.3.7 (P2-07): 遅延再検証キューへ退避し、ワーカーは停止せず他の正常ファイルの転送を即座に継続する
+                        TryScheduleDeferredReverify(job, jobRes.DeferReverifyUntilUtc);
+                        continue;
+                    }
+
+                    if (jobRes.RequeueJob)
+                    {
+                        requeue.Enqueue(job);
+                        Interlocked.Increment(ref remainingJobs);
                         break;
                     }
 
@@ -2299,7 +2327,7 @@ public sealed class AutoTurboConcurrencyController
                         {
                             int countBefore = deferredItems.Count;
                             DateTime nowUtc = nowUtcFn();
-                            if (Volatile.Read(ref journalFatalFlag) != 0)
+                            if (Volatile.Read(ref journalFatalFlag) != 0 || externalDispatchStopToken.IsCancellationRequested)
                             {
                                 // v2.7.26 (N4): 共通ジャーナル障害による停止時は、期限前の遅延再検証項目を
                                 // 「期限超過失敗 (DeferredReverifyExpired)」へ誤変換せず、Pending のまま
@@ -2385,6 +2413,7 @@ public sealed class AutoTurboConcurrencyController
         bool finalAuthFailed = Volatile.Read(ref authFailedFlag) != 0;
         bool finalSecRejected = Volatile.Read(ref securityRejectedFlag) != 0;
         var finalUnexpected = unexpectedExceptions.ToList();
+        SyncExternalJournalFatalStateIfActive();
         bool finalJournalFatal = Volatile.Read(ref journalFatalFlag) != 0;
         string? primaryReason = ManagedWorkerPoolSummary.ResolvePrioritizedReason(
             finalAuthFailed, authFailureMessage,

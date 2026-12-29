@@ -1384,6 +1384,7 @@ public sealed class Schema13UpgradeCompatibilityTests
 
         string? prevMap = DownloadPathOwnershipMap.MapDirectoryOverride;
         var prevLock = PlatformServices.CrossProcessLock;
+        string prevLang = LocalizationManager.CurrentCode;
         try
         {
             DownloadPathOwnershipMap.MapDirectoryOverride = dlMapDir;
@@ -1422,6 +1423,7 @@ public sealed class Schema13UpgradeCompatibilityTests
         }
         finally
         {
+            LocalizationManager.SetLanguage(prevLang);
             PlatformServices.CrossProcessLock = prevLock;
             DownloadPathOwnershipMap.MapDirectoryOverride = prevMap;
         }
@@ -1519,6 +1521,560 @@ public sealed class Schema13UpgradeCompatibilityTests
         finally
         {
             DownloadPathOwnershipMap.BatchFlushFailureHookForTest = null;
+            DownloadPathOwnershipMap.MapDirectoryOverride = prevMap;
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(loop, Task.Delay(300)); } catch { }
+        }
+    }
+
+
+    // =========================================================================
+    // v2.7.33 R2 (T01 / T02): Failed ReleaseClaimStrict(A) -> SAME-SESSION
+    // reclaim (both recovery & manual) -> Preflight / RepairPending / other
+    // Release / BatchEnd / stale Release(A, oldTok) MUST NEVER clear A's
+    // active disk owner or allow a 2nd concurrent claim!
+    // =========================================================================
+    [Fact]
+    public void V2733_R2_T01_T02_SameSessionReclaim_NeverClearedByPreflight_OtherRelease_ExplicitRepair_OrBatchEnd()
+    {
+        using var scope = new JournalScope();
+        var prevLock = PlatformServices.CrossProcessLock;
+        const string sameSession = "sess-r2-same";
+        try
+        {
+            // Seed entries A and B owned by nobody
+            var entryA = new UploadJournalEntry
+            {
+                Id = "r2-entry-a", ResourceKey = Resource, SiteKey = $"{Resource}|0",
+                Host = "journal.test", Port = 21, User = "user", RemotePath = "/site/r2_a.txt",
+                State = UploadJournalState.Swapped, ExpectedNewSize = 10
+            };
+            var entryB = new UploadJournalEntry
+            {
+                Id = "r2-entry-b", ResourceKey = Resource, SiteKey = $"{Resource}|0",
+                Host = "journal.test", Port = 21, User = "user", RemotePath = "/site/r2_b.txt",
+                State = UploadJournalState.Swapped, ExpectedNewSize = 10
+            };
+            UploadRecoveryJournal.RegisterNewStrict(entryA, out long initTokA);
+            UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, initTokA);
+            UploadRecoveryJournal.RegisterNewStrict(entryB, out long initTokB);
+            UploadRecoveryJournal.ReleaseClaimStrict(entryB.Id, initTokB);
+
+            // (1) Recovery claim A (gen 1), then ReleaseClaimStrict(A, tok1) fails with lock timeout!
+            Assert.True(UploadRecoveryJournal.TryClaimForRecoveryStrict(entryA.Id, sameSession, false, out var c1, out long tok1));
+            Assert.NotNull(c1);
+            PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+            Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, tok1));
+            Assert.Equal(1, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
+            Assert.False(UploadRecoveryJournal.IsEntryActiveInProcessForTest(entryA.Id));
+
+            // (2) Lock recovers -> Background recovery re-claims A in the EXACT SAME session (gen 2)!
+            PlatformServices.CrossProcessLock = prevLock;
+            Assert.True(UploadRecoveryJournal.TryClaimForRecoveryStrict(entryA.Id, sameSession, false, out var c2, out long tok2));
+            Assert.NotNull(c2);
+            Assert.True(tok2 > tok1);
+            Assert.True(UploadRecoveryJournal.IsEntryActiveInProcessForTest(entryA.Id));
+            Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
+
+            // (3) Run ALL repair entry points + stale Release(A, tok1) while A (tok2) is active:
+            //     Preflight, explicit RepairPendingClaimReleasesStrict, other entry Release(B), BatchScope end, and stale Release(A, tok1)!
+            var pf = UploadRecoveryJournal.PreflightCheckAndMigrateStrict();
+            Assert.True(pf.IsHealthy);
+            Assert.Equal(0, UploadRecoveryJournal.RepairPendingClaimReleasesStrict());
+
+            Assert.True(UploadRecoveryJournal.TryClaimForRecoveryStrict(entryB.Id, sameSession, false, out _, out long tokB));
+            UploadRecoveryJournal.ReleaseClaimStrict(entryB.Id, tokB);
+
+            using (UploadRecoveryJournal.BeginBatchScope()) { }
+
+            // Stale delayed Release(A, tok1) MUST NOT clear disk owner or active status of tok2!
+            UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, tok1);
+
+            var diskA = UploadRecoveryJournal.LoadForResourceStrict(Resource).Single(e => e.Id == entryA.Id);
+            Assert.Equal(UploadRecoveryJournal.CurrentInstanceId, diskA.OwnerInstanceId);
+            Assert.True(diskA.OwnerProcessId > 0);
+            Assert.Equal(OwnerLivenessState.Live, UploadRecoveryJournal.GetOwnerLiveness(diskA));
+            Assert.True(UploadRecoveryJournal.IsEntryActiveInProcessForTest(entryA.Id));
+            // Second concurrent claim MUST be rejected!
+            Assert.False(UploadRecoveryJournal.TryClaimForRecoveryStrict(entryA.Id, sameSession, false, out _, out _));
+
+            // (4) Now release tok2 legitimately -> manual reclaim (gen 3) -> verify Preflight protects manual claim too!
+            UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, tok2);
+            Assert.True(UploadRecoveryJournal.TryClaimForManualResolutionWithTokenStrict(
+                entryA.Id, sameSession, out var mClaim, out string mReject, out long tok3));
+            Assert.NotNull(mClaim);
+            Assert.Equal("", mReject);
+            Assert.True(tok3 > tok2);
+            Assert.True(UploadRecoveryJournal.PreflightCheckAndMigrateStrict().IsHealthy);
+            var diskManualA = UploadRecoveryJournal.LoadForResourceStrict(Resource).Single(e => e.Id == entryA.Id);
+            Assert.Equal(OwnerLivenessState.Live, UploadRecoveryJournal.GetOwnerLiveness(diskManualA));
+            Assert.False(UploadRecoveryJournal.TryClaimForRecoveryStrict(entryA.Id, sameSession, false, out _, out _));
+
+            UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, tok3);
+        }
+        finally
+        {
+            PlatformServices.CrossProcessLock = prevLock;
+        }
+    }
+
+    // =========================================================================
+    // v2.7.33 R2 (T03): Re-claim interleaving AFTER inner ReleaseClaimStrict
+    // unlock and BEFORE outer finally runs MUST NOT be unmarked by the old
+    // release's outer finally!
+    // =========================================================================
+    [Fact]
+    public void V2733_R2_T03_DelayedOldReleaseOuterFinally_NeverUnmarksNewlyReclaimedEntry()
+    {
+        using var scope = new JournalScope();
+        long interleavedTok = 0;
+        try
+        {
+            var entryA = new UploadJournalEntry
+            {
+                Id = "r2-t03-a", ResourceKey = Resource, SiteKey = $"{Resource}|0",
+                Host = "journal.test", Port = 21, User = "user", RemotePath = "/site/r2_t03.txt",
+                State = UploadJournalState.Swapped, ExpectedNewSize = 10
+            };
+            UploadRecoveryJournal.RegisterNewStrict(entryA, out long tok1);
+
+            UploadRecoveryJournal.OnAfterReleaseUnlockBeforeOuterFinallyForTest = () =>
+            {
+                // Right after ReleaseClaimStrict(tok1) releases the cross-process lock, BEFORE its outer finally runs:
+                // another thread/task legitimately re-claims A with tok2!
+                UploadRecoveryJournal.OnAfterReleaseUnlockBeforeOuterFinallyForTest = null;
+                bool reclaimed = UploadRecoveryJournal.TryClaimForRecoveryStrict(entryA.Id, "sess-t03", false, out _, out interleavedTok);
+                Assert.True(reclaimed);
+                Assert.True(interleavedTok > tok1);
+            };
+
+            UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, tok1);
+
+            // Outer finally of tok1 MUST NOT have unmarked tok2!
+            Assert.True(interleavedTok > tok1);
+            Assert.True(UploadRecoveryJournal.IsEntryActiveInProcessForTest(entryA.Id));
+            var diskA = Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(Resource));
+            Assert.Equal(OwnerLivenessState.Live, UploadRecoveryJournal.GetOwnerLiveness(diskA));
+            Assert.False(UploadRecoveryJournal.TryClaimForRecoveryStrict(entryA.Id, "sess-t03", false, out _, out _));
+
+            UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, interleavedTok);
+            Assert.False(UploadRecoveryJournal.IsEntryActiveInProcessForTest(entryA.Id));
+        }
+        finally
+        {
+            UploadRecoveryJournal.OnAfterReleaseUnlockBeforeOuterFinallyForTest = null;
+        }
+    }
+
+    // =========================================================================
+    // v2.7.33 R2 (T04): Contrast checks — unclaimed failed release IS repaired
+    // on recovery; foreign instance owner is NOT cleared; deleted entry pending
+    // is cleanly discarded!
+    // =========================================================================
+    [Fact]
+    public void V2733_R2_T04_Contrast_UnclaimedRepairClearsOwner_DeletedAndForeignCleanedSafely()
+    {
+        using var scope = new JournalScope();
+        var prevLock = PlatformServices.CrossProcessLock;
+        try
+        {
+            var eUnclaimed = new UploadJournalEntry
+            {
+                Id = "r2-t04-unclaimed", ResourceKey = Resource, SiteKey = $"{Resource}|0",
+                Host = "journal.test", Port = 21, User = "user", RemotePath = "/site/t04_u.txt",
+                State = UploadJournalState.OldCleanupPending, ExpectedNewSize = 10
+            };
+            UploadRecoveryJournal.RegisterNewStrict(eUnclaimed, out long tokU);
+
+            var eDeleted = new UploadJournalEntry
+            {
+                Id = "r2-t04-deleted", ResourceKey = Resource, SiteKey = $"{Resource}|0",
+                Host = "journal.test", Port = 21, User = "user", RemotePath = "/site/t04_d.txt",
+                State = UploadJournalState.OldCleanupPending, ExpectedNewSize = 10
+            };
+            UploadRecoveryJournal.RegisterNewStrict(eDeleted, out long tokD);
+
+            // Fail release for both
+            PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+            Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.ReleaseClaimStrict(eUnclaimed.Id, tokU));
+            Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.ReleaseClaimStrict(eDeleted.Id, tokD));
+            Assert.Equal(2, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
+
+            // Restore lock -> remove eDeleted directly, then run Preflight -> eUnclaimed MUST be cleared, pending count -> 0!
+            PlatformServices.CrossProcessLock = prevLock;
+            UploadRecoveryJournal.RemoveStrict(eDeleted.Id);
+            var pf = UploadRecoveryJournal.PreflightCheckAndMigrateStrict();
+            Assert.True(pf.IsHealthy);
+            Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
+
+            var kept = Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(Resource));
+            Assert.Equal(eUnclaimed.Id, kept.Id);
+            Assert.Equal("", kept.OwnerInstanceId);
+            Assert.Equal(0, kept.OwnerProcessId);
+        }
+        finally
+        {
+            PlatformServices.CrossProcessLock = prevLock;
+        }
+    }
+
+    // =========================================================================
+    // v2.7.33 R1 (T07): Pool MUST process IsJournalFatal BEFORE DeferForReverify
+    // and RequeueJob, waking waiting workers immediately with ZERO false expiry,
+    // ZERO duplicate/requeue loop, and ZERO second connect!
+    // =========================================================================
+    [Fact]
+    public async Task V2733_R1_T07_PoolFatalPrecedesDeferAndRequeue_AndExternalStopTokenWakesWaiter()
+    {
+        // (1) DeferForReverify=true + IsJournalFatal=true MUST prioritize fatal and wake Worker B immediately!
+        {
+            var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+            var workerAConnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var workerBBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int throttleCalls = 0, connectCalls = 0, expiredCalls = 0;
+
+            var poolTask = AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+                jobReader: ch.Reader,
+                totalJobCount: 2,
+                fixedMaxWorkers: 2,
+                controller: null,
+                waitIfGloballyThrottledAsync: async tok =>
+                {
+                    if (Interlocked.Increment(ref throttleCalls) == 2)
+                    {
+                        workerBBlocked.TrySetResult();
+                        await Task.Delay(Timeout.InfiniteTimeSpan, tok);
+                    }
+                },
+                connectWorkerAsync: (_, _, _) =>
+                {
+                    Interlocked.Increment(ref connectCalls);
+                    workerAConnected.TrySetResult();
+                    return Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object()));
+                },
+                disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+                processJobAsync: (_, slot, _, _) => Task.FromResult(new WorkerJobResult<object>(
+                    slot.Current, CompletedForRampUp: false, IsAuthFatal: false,
+                    DeferForReverify: true,
+                    DeferReverifyUntilUtc: DateTime.UtcNow.AddSeconds(2),
+                    IsJournalFatal: true,
+                    JournalFatalMessage: "Simulated R1 defer+journal fatal",
+                    JournalFailureKind: JournalLoadFailureKind.IoOrPermissionError)),
+                onAuthFatal: null,
+                onSecurityRejected: null,
+                onRampUp: null,
+                ct: CancellationToken.None,
+                initialStaggerMs: 0,
+                onDeferredReverifyExpired: (_, _) => Interlocked.Increment(ref expiredCalls));
+
+            await Task.WhenAny(Task.WhenAll(workerAConnected.Task, workerBBlocked.Task), Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.True(workerAConnected.Task.IsCompleted && workerBBlocked.Task.IsCompleted);
+            await ch.Writer.WriteAsync(0);
+            ch.Writer.Complete();
+
+            var finished = await Task.WhenAny(poolTask, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.Same(poolTask, finished);
+            var summary = await poolTask;
+            Assert.True(summary.JournalFatal);
+            Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, summary.JournalFailureKind);
+            Assert.Equal(1, Volatile.Read(ref connectCalls));
+            Assert.Equal(0, Volatile.Read(ref expiredCalls));
+        }
+
+        // (2) RequeueJob=true + IsJournalFatal=true MUST prioritize fatal without requeue loop!
+        {
+            var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+            await ch.Writer.WriteAsync(0);
+            ch.Writer.Complete();
+            int jobRuns = 0;
+
+            var summary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+                jobReader: ch.Reader,
+                totalJobCount: 1,
+                fixedMaxWorkers: 1,
+                controller: null,
+                waitIfGloballyThrottledAsync: null,
+                connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+                disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+                processJobAsync: (_, slot, _, _) =>
+                {
+                    Interlocked.Increment(ref jobRuns);
+                    return Task.FromResult(new WorkerJobResult<object>(
+                        slot.Current, CompletedForRampUp: false, IsAuthFatal: false,
+                        RequeueJob: true,
+                        IsJournalFatal: true,
+                        JournalFatalMessage: "Simulated R1 requeue+journal fatal",
+                        JournalFailureKind: JournalLoadFailureKind.IoOrPermissionError));
+                },
+                onAuthFatal: null,
+                onSecurityRejected: null,
+                onRampUp: null,
+                ct: CancellationToken.None,
+                initialStaggerMs: 0);
+
+            Assert.True(summary.JournalFatal);
+            Assert.Equal(1, Volatile.Read(ref jobRuns));
+        }
+    }
+
+    // =========================================================================
+    // v2.7.33 R1 (T06): Real SafeUploadCore (post-publish verify transient defer
+    // + ReleaseClaimStrict lock timeout -> OnPostCommitJournalFault -> shared
+    // dispatchStopCts) wired to real RunManagedWorkerPoolWithSlotAsync MUST wake
+    // Worker B waiting in pre-connect throttle WITHOUT canceling user ct!
+    // =========================================================================
+    [Fact]
+    public async Task V2733_R1_T06_RealSafeUploadPostPublishDeferAndReleaseFault_WakesWaitingPoolWorkerWithoutUserCancel()
+    {
+        using var scope = new JournalScope();
+        string localFile = Path.Combine(scope.DirectoryPath, "r1_t06.txt");
+        File.WriteAllText(localFile, "R1_T06_PUBLISHED", new UTF8Encoding(false));
+        long expectedLen = new FileInfo(localFile).Length;
+
+        var connInfo = new FtpConnectionInfo("127.0.0.1", 21, "u", "p", EncryptionOption.PlainFtp);
+        var prevLock = PlatformServices.CrossProcessLock;
+
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        var workerAConnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerBBlockedInThrottle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int throttleCalls = 0;
+        int connectCalls = 0;
+
+        using var sharedStopCts = new CancellationTokenSource();
+        int extJournalFatal = 0;
+        int extJournalKind = 0;
+        string? extJournalMsg = null;
+
+        try
+        {
+            var poolTask = AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+                jobReader: ch.Reader,
+                totalJobCount: 2,
+                fixedMaxWorkers: 2,
+                controller: null,
+                waitIfGloballyThrottledAsync: async tok =>
+                {
+                    if (Interlocked.Increment(ref throttleCalls) == 2)
+                    {
+                        workerBBlockedInThrottle.TrySetResult();
+                        await Task.Delay(Timeout.InfiniteTimeSpan, tok);
+                    }
+                },
+                connectWorkerAsync: (_, _, _) =>
+                {
+                    Interlocked.Increment(ref connectCalls);
+                    workerAConnected.TrySetResult();
+                    return Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object()));
+                },
+                disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+                processJobAsync: async (_, slot, _, _) =>
+                {
+                    JournalLoadFailureKind postFaultKind = JournalLoadFailureKind.None;
+                    string? postFaultMsg = null;
+
+                    var ops = new FtpTransferEngine.SafeUploadRemoteOps
+                    {
+                        GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+                        UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+                        VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(expectedLen),
+                        VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, expectedLen)),
+                        RenameAsync = (_, _, _) => Task.CompletedTask,
+                        VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+                        EnsureConnectedAsync = _ => Task.CompletedTask,
+                        CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+                        GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-1L),
+                        ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+                        DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+                        TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+                        IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+                        TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true),
+                        // Direct new-file publish succeeded; post-publish verify throws IOException ->
+                        // Standard mode persists defer state (1st lock call) then throws IsTransientDeferredRecoverable,
+                        // and finally ReleaseClaimStrict hits 2nd lock call timeout -> OnPostCommitJournalFault!
+                        VerifyPublishedMainSizeAsync = (_, _) =>
+                        {
+                            PlatformServices.CrossProcessLock = new CountDownTimeoutLockService(prevLock, allowBeforeTimeout: 1);
+                            throw new IOException("Simulated post-publish verify transient failure");
+                        },
+                        PreferTwoStageOverwriteStaging = false,
+                        AutoRecoveryMode = AutoRecoveryMode.Standard,
+                        OnPostCommitJournalFault = (jk, jm) =>
+                        {
+                            postFaultKind = jk;
+                            postFaultMsg = jm;
+                            Volatile.Write(ref extJournalKind, (int)jk);
+                            extJournalMsg = jm;
+                            Interlocked.Exchange(ref extJournalFatal, 1);
+                            sharedStopCts.Cancel();
+                        }
+                    };
+
+                    bool deferred = false;
+                    try
+                    {
+                        await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                            connInfo, "sess-r1-t06", localFile, "/site/r1_t06.txt", expectedLen,
+                            ops, beforeCommitSwapAsync: null, _ => { }, CancellationToken.None);
+                    }
+                    catch (NonRetryableTransferException nrex) when (nrex.IsTransientDeferredRecoverable)
+                    {
+                        deferred = true;
+                    }
+
+                    Assert.True(deferred);
+                    Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, postFaultKind);
+                    bool hasFault = postFaultKind != JournalLoadFailureKind.None;
+                    return new WorkerJobResult<object>(
+                        slot.Current, CompletedForRampUp: false, IsAuthFatal: false,
+                        DeferForReverify: !hasFault,
+                        IsJournalFatal: hasFault,
+                        JournalFatalMessage: postFaultMsg,
+                        JournalFailureKind: postFaultKind);
+                },
+                onAuthFatal: null,
+                onSecurityRejected: null,
+                onRampUp: null,
+                ct: CancellationToken.None,
+                initialStaggerMs: 0,
+                externalDispatchStopToken: sharedStopCts.Token,
+                externalJournalFatalStateProvider: () => (
+                    Volatile.Read(ref extJournalFatal) != 0,
+                    (JournalLoadFailureKind)Volatile.Read(ref extJournalKind),
+                    extJournalMsg));
+
+            // Wait deterministically until Worker A is connected AND Worker B is blocked in pre-connect throttle!
+            await Task.WhenAny(Task.WhenAll(workerAConnected.Task, workerBBlockedInThrottle.Task), Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.True(workerAConnected.Task.IsCompleted && workerBBlockedInThrottle.Task.IsCompleted);
+
+            await ch.Writer.WriteAsync(0);
+            ch.Writer.Complete();
+
+            var finished = await Task.WhenAny(poolTask, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.Same(poolTask, finished);
+            var summary = await poolTask;
+            Assert.True(summary.JournalFatal);
+            Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, summary.JournalFailureKind);
+            Assert.Equal(1, Volatile.Read(ref connectCalls));
+        }
+        finally
+        {
+            PlatformServices.CrossProcessLock = prevLock;
+        }
+    }
+
+    // =========================================================================
+    // v2.7.33 O1 (T11): ReuploadPreRecoveryResult.PublishedToMain MUST be false
+    // for pre-publish TransientDeferred and true only for post-publish resume
+    // TransientDeferred!
+    // =========================================================================
+    [Fact]
+    public void V2733_O1_T11_ReuploadPreRecoveryResult_PublishedToMain_DistinguishesPreAndPostPublishDefer()
+    {
+        var prePublishDefer = new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.TransientDeferred, DateTime.UtcNow.AddSeconds(2), "pre-publish");
+        var postPublishDefer = new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.TransientDeferred, DateTime.UtcNow.AddSeconds(2), "post-publish", PublishedToMain: true);
+        Assert.False(prePublishDefer.PublishedToMain);
+        Assert.True(postPublishDefer.PublishedToMain);
+    }
+
+    // =========================================================================
+    // v2.7.33 O2 (T13) & F4 (T12): DownloadFilteredAsync BeginBatchCommitScope
+    // lock failure MUST set DownloadOwnershipStartFailed=true,
+    // DownloadOwnershipFinalizationFailed=false, Completed=0, RETR=0; AND
+    // overlapping nested Upload/Download batch scopes MUST return to depth 0!
+    // =========================================================================
+    [Fact]
+    public async Task V2733_O2_T13_And_F4_T12_DownloadBeginLockFailure_ZeroRetr_StartFailedFlag_AndNestedScopesZeroDepth()
+    {
+        using var scope = new JournalScope();
+        string dlMapDir = Path.Combine(scope.DirectoryPath, "dl_map_o2");
+        string srvDir = Path.Combine(scope.DirectoryPath, "srv_o2");
+        string localDir = Path.Combine(scope.DirectoryPath, "local_o2");
+        Directory.CreateDirectory(dlMapDir);
+        Directory.CreateDirectory(Path.Combine(srvDir, "site"));
+        Directory.CreateDirectory(localDir);
+        File.WriteAllText(Path.Combine(srvDir, "site", "a.txt"), "O2_A", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(srvDir, "site", "b.txt"), "O2_B", new UTF8Encoding(false));
+
+        int retrCount = 0;
+        var (listener, port, loop, cts) = StartMinimalLoopbackFtpServer(srvDir, (cmd, _) =>
+        {
+            if (cmd == "RETR") Interlocked.Increment(ref retrCount);
+        });
+
+        string? prevMap = DownloadPathOwnershipMap.MapDirectoryOverride;
+        var prevLock = PlatformServices.CrossProcessLock;
+        try
+        {
+            DownloadPathOwnershipMap.MapDirectoryOverride = dlMapDir;
+            var connInfo = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            await using var engine = new FtpTransferEngine();
+            var logs = new List<string>();
+            await engine.ConnectAsync(connInfo, logs.Add, cts.Token);
+
+            var targets = new[]
+            {
+                new RemoteSelectionTarget("/site/a.txt", "a.txt", IsDirectory: false, Size: 4),
+                new RemoteSelectionTarget("/site/b.txt", "b.txt", IsDirectory: false, Size: 4),
+            };
+
+            // (1) O2: Fail BeginBatchCommitScope via cross-process lock timeout
+            //     (allow 1st lock call if plan reads ownership map, then fail BeginBatchCommitScope!)
+            // First warm-read ownership map, then inject AlwaysTimeoutLockService right before BeginBatchCommitScope via ExecuteJobsAsync?
+            // Note: DownloadFilteredAsync reads ownership map before ExecuteJobsAsync, so allow 1 call for plan read and fail 2nd (BeginBatchCommitScope)!
+            PlatformServices.CrossProcessLock = new CountDownTimeoutLockService(prevLock, allowBeforeTimeout: 1);
+            var startRes = await engine.DownloadFilteredAsync(
+                targets, "", localDir, maxConcurrency: 2, skipSameSize: false,
+                logs.Add, (_, _) => { }, (_, _, _, _, _) => { }, cts.Token);
+            PlatformServices.CrossProcessLock = prevLock;
+
+            Assert.Equal(0, startRes.Completed);
+            Assert.Equal(2, startRes.Failed);
+            Assert.True(startRes.DownloadOwnershipStartFailed);
+            Assert.False(startRes.DownloadOwnershipFinalizationFailed);
+            Assert.Equal(0, Volatile.Read(ref retrCount));
+
+            // Verify localized JA/EN start-blocked strings exist and do NOT claim files were saved
+            LocalizationManager.SetLanguage("ja");
+            string jaStart = LocalizationManager.T("msg.transfer_download_ownership_start_blocked", "ダウンロード", 2, "0.1s", "lock timeout");
+            Assert.DoesNotContain("保存済み", jaStart);
+            LocalizationManager.SetLanguage("en");
+            string enStart = LocalizationManager.T("msg.transfer_download_ownership_start_blocked", "Download", 2, "0.1s", "lock timeout");
+            Assert.DoesNotContain("files saved", enStart);
+
+            // (2) F4 (T12): Overlapping nested Upload & Download batch scopes (depth 0 -> 1 -> 2 -> 1 -> 0)
+            var u1 = UploadRecoveryJournal.BeginBatchScope();
+            var u2 = UploadRecoveryJournal.BeginBatchScope();
+            Assert.Equal(2, UploadRecoveryJournal.ActiveBatchScopeDepthForTest);
+            u2.Dispose();
+            Assert.Equal(1, UploadRecoveryJournal.ActiveBatchScopeDepthForTest);
+            PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+            Assert.Throws<NonRetryableTransferException>(() => u1.Dispose());
+            u1.Dispose(); // duplicate dispose no-op
+            Assert.Equal(0, UploadRecoveryJournal.ActiveBatchScopeDepthForTest);
+            PlatformServices.CrossProcessLock = prevLock;
+            using (UploadRecoveryJournal.BeginBatchScope()) { }
+            Assert.Equal(0, UploadRecoveryJournal.ActiveBatchScopeDepthForTest);
+            Assert.False(UploadRecoveryJournal.HasPendingBatchFinalizationForTest);
+
+            var d1 = DownloadPathOwnershipMap.BeginBatchCommitScope();
+            var d2 = DownloadPathOwnershipMap.BeginBatchCommitScope();
+            Assert.Equal(2, DownloadPathOwnershipMap.ActiveBatchCommitScopeDepthForTest);
+            d2.Dispose();
+            Assert.Equal(1, DownloadPathOwnershipMap.ActiveBatchCommitScopeDepthForTest);
+            PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+            Assert.Throws<TimeoutException>(() => d1.Dispose());
+            d1.Dispose();
+            Assert.Equal(0, DownloadPathOwnershipMap.ActiveBatchCommitScopeDepthForTest);
+            PlatformServices.CrossProcessLock = prevLock;
+            using (DownloadPathOwnershipMap.BeginBatchCommitScope()) { }
+            Assert.Equal(0, DownloadPathOwnershipMap.ActiveBatchCommitScopeDepthForTest);
+
+            await engine.DisconnectAsync();
+        }
+        finally
+        {
+            PlatformServices.CrossProcessLock = prevLock;
             DownloadPathOwnershipMap.MapDirectoryOverride = prevMap;
             cts.Cancel();
             try { listener.Stop(); } catch { }
