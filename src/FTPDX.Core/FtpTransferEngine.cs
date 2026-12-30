@@ -13205,6 +13205,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                 return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.TransientDeferred, deferPub, "再開切替後の公開確認が未確定のため再待機", PublishedToMain: true), null);
                             }
                             catch (OperationCanceledException) when (userCt.IsCancellationRequested) { throw; }
+                            catch (NonRetryableTransferException jnrResumeEx) when (jnrResumeEx.JournalFailureKind != JournalLoadFailureKind.None) { throw; }
                             catch (Exception resumeEx) when (!IsSessionFatalAuthOrSecurityException(resumeEx))
                             {
                                 DateTime deferErr = DateTime.UtcNow.AddSeconds(2);
@@ -13310,6 +13311,10 @@ public class FtpTransferEngine : IAsyncDisposable
             return (new ReuploadPreRecoveryResult(ReuploadPreRecoveryOutcome.StillBlocked, Detail: claimed.ManualReviewBlockingReason), null);
         }
         catch (OperationCanceledException) when (userCt.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (NonRetryableTransferException jnrOuterEx) when (jnrOuterEx.JournalFailureKind != JournalLoadFailureKind.None)
         {
             throw;
         }
@@ -32966,9 +32971,17 @@ public class FtpTransferEngine : IAsyncDisposable
                         SignalCommonJournalStop(
                             retryRes.JournalFailureKind,
                             lastErr ?? $"復旧ジャーナルの共通障害({retryRes.JournalFailureKind})を検知しました");
+                        var curRemoteStage = (UploadJobRemoteStage)Volatile.Read(ref jobRemoteStages[jobIndex]);
                         bool hadTransmittedBytes = job.IsUpload &&
                             (prevRep > 0 || (jobSourceState != null && jobSourceState.ProofState != UploadSourceProofState.NotYetTransmitted));
-                        if (hadTransmittedBytes)
+                        if (job.IsUpload && curRemoteStage == UploadJobRemoteStage.PublishedPendingVerify)
+                        {
+                            // v2.7.40 (O1): 公開切替済み・公開後確認待ち（TEMP 再開 RNTO 後の finally 解除失敗を含む）は
+                            // 先に Failed へ回収せず Pending のまま最終コレクターへ委ね、PublishedPendingVerifyCount と
+                            // CommitStateUnknown + SourceIdentity を二重計上なく一貫分類する。
+                            jobStates[jobIndex] = JobLifecycleState.Pending;
+                        }
+                        else if (hadTransmittedBytes)
                         {
                             jobStates[jobIndex] = JobLifecycleState.Failed;
                             Interlocked.Increment(ref failed);

@@ -1,3 +1,14 @@
+## [2.7.40] - 2026-12-31
+
+### Complete O1 Final Classification for Post-Publish `finally` Faults & Expand Real-Path, Two-Process, Concurrent Scope & Installer Regression Tests
+- **O1 Final Classification Fix (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - Updated `ExecuteJobsAsync`'s `else if (retryRes.IsJournalFatal)` branch to inspect `jobRemoteStages[jobIndex]` and leave `UploadJobRemoteStage.PublishedPendingVerify` jobs as `Pending` for `CollectUnfinishedJobsWithSafetyFlagsDetailed`, accurately surfacing `PublishedPendingVerifyCount`, `SafeUploadOutcome.CommitStateUnknown`, and `SourceIdentity` without double-counting into `Failed`.
+  - Re-threw `NonRetryableTransferException` with `JournalFailureKind != None` in `TryRecoverBlockingEntryForReuploadAsync` catch blocks so journal faults during resume never collapse into `StillBlocked`/`TransientDeferred`.
+- **Expanded Regression & Integration Tests (Core 1,037 -> 1,043; Windows 48 -> 49)**:
+  - `Schema13UpgradeCompatibilityTests.cs`: Added end-to-end production `UploadPathsAsync` O1 test, delayed old catch after new claim completion test, repair-snapshot vs. newer-pending-token interleaving test, true two-OS-process (`dotnet vstest` distinct PID) claim exclusion test, and 4-thread concurrent Upload/Download batch scope tests with real data/WAL and `End` lock failure recovery.
+  - `installer/SetupForm.cs` / `WindowsInstallerAndIntegrationTests.cs`: Added `V2740_SetupForm_HeaderRunningLongPathAndLiveLanguageToggle_NeverClipsOrOverlaps` covering header subtitle, `Running` stage, long/invalid paths, and live JA/EN switching.
+- Preserves all J1/R1/R2/O2/N1/N2/F4/F5 guarantees, Journal Schema 14, and Manifest Schema 3.
+
 ## [2.7.39] - 2026-12-30
 
 ### Fix Windows Setup Installer Footer Text Clipping & Button Mis-Wrapping

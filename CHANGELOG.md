@@ -1,3 +1,20 @@
+## [2.7.40] - 2026-12-31
+
+### O1 公開後 `finally` 障害の最終分類反映＆回帰・実 2 プロセス・並行スコープ・インストーラー統合テスト拡充
+- **O1 補完修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `ExecuteJobsAsync` の `else if (retryRes.IsJournalFatal)` において、`jobRemoteStages[jobIndex] == UploadJobRemoteStage.PublishedPendingVerify` のジョブを先に `Failed` へ回収せず `Pending` のまま最終コレクター（`CollectUnfinishedJobsWithSafetyFlagsDetailed`）へ委ねるよう修正。同一ジョブの送信済み TEMP から `RNTO` 公開後に確認不明＋`finally` `ReleaseClaimStrict` 障害が重なった場合も、二重計上なく `PublishedPendingVerifyCount`・`SafeUploadOutcome.CommitStateUnknown`・`SourceIdentity` として最終 `TransferResult` へ正確に反映。
+  - `TryRecoverBlockingEntryForReuploadAsync` の内外 `catch` 節で `JournalFailureKind != None` の `NonRetryableTransferException` を再送出し、復旧再開中のジャーナル共通障害が `StillBlocked` / `TransientDeferred` へ握りつぶされず共通停止へ伝播するよう統一。
+- **回帰・実経路・実 2 プロセス・並行スコープ・インストーラー試験拡充（Core 1,037 → 1,043 件・Windows 48 → 49 件）**:
+  - `Schema13UpgradeCompatibilityTests.cs`:
+    - `V2740_O1_ProductionUploadPathsAsync_TempResumeRntoAndFinallyReleaseFault_ClassifiesAsPublishedPendingVerifyOnce`: 本番 `UploadPathsAsync` → `ExecuteJobsAsync` → `OldStagedConfirmed` 再開 → 実 `RNTO` → `finally` `ReleaseClaimStrict` タイムアウトを通し、`PublishedPendingVerifyCount == 1`・`Failed == 0`・`CommitStateUnknown`・`SourceIdentity` 保持・`STOR == 1` / `RNTO == 2` を検証。
+    - `V2740_J1_DelayedOldCatchAfterNewClaimCompleted_NeverRevivesPending_AndRetiresCleanly`: 新世代 claim が取得・完了解放した後に遅延旧 `catch` が戻っても修復予約を復活させず退役することを確認。
+    - `V2740_J1_RepairSnapshotInterleavedWithNewerPendingToken_NeverRemovesNewerPending`: 修復 snapshot 後に新世代の修復予約が発生しても、旧 snapshot の commit で新予約を削除しないことを確認。
+    - `V2740_R2_TwoIndependentOsProcesses_ClaimExclusion_BlocksSecondPidUntilLegitimateRelease`（＋子ワーカー）: `dotnet vstest` で独立した別 PID の OS 子プロセスを起動し、所有中の競合 claim 拒否・正当解放後の取得成功を検証。
+    - `V2740_F4_ConcurrentMultiThreadBatchScopes_WithRealDataWalAndEndFailure_RecoversCleanly`: Upload / Download 双方で実データ・WAL を伴う 4 スレッド並行 `Begin`/`End` スコープ交差と `End` ロック失敗からの回復を検証。
+  - `installer/SetupForm.cs` / `WindowsInstallerAndIntegrationTests.cs`:
+    - 読取専用テストヘルパーを追加し、`V2740_SetupForm_HeaderRunningLongPathAndLiveLanguageToggle_NeverClipsOrOverlaps` でヘッダー字幕・実行中画面（進捗／ログ）・長パス／エラー文・ライブ日英切替の見切れゼロを検証（静的監査通過・CI 実行および実機検証はプッシュ後確認）。
+- J1 ライフサイクル回収・R1 共通停止・R2 世代保護・O2・Schema 14・保全マニフェスト Schema 3・N1/N2・F4/F5 はすべて維持。
+
 ## [2.7.39] - 2026-12-30
 
 ### Windows セットアップ画面（インストーラー）下部フッター文字見切れ・ボタン誤折り返し修正

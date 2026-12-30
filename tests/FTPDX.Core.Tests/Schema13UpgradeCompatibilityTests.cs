@@ -2858,6 +2858,673 @@ public sealed class Schema13UpgradeCompatibilityTests
         }
     }
 
+
+    // =========================================================================
+    // v2.7.40 O1 (Production End-to-End): Real UploadPathsAsync -> real
+    // ExecuteJobsAsync -> OldStagedConfirmed defer -> real resume RNTO ->
+    // post-publish verify unknown + finally ReleaseClaimStrict timeout!
+    // MUST classify ONCE as PublishedPendingVerifyCount == 1 (Failed == 0,
+    // BlockedByJournal == true, CommitStateUnknown, SourceIdentity preserved,
+    // STOR == 1, RNTO == 2, server file content == new payload)!
+    // =========================================================================
+    [Fact]
+    public async Task V2740_O1_ProductionUploadPathsAsync_TempResumeRntoAndFinallyReleaseFault_ClassifiesAsPublishedPendingVerifyOnce()
+    {
+        using var scope = new JournalScope();
+        string srcDir = Path.Combine(scope.DirectoryPath, "src_o1_e2e");
+        string srvDir = Path.Combine(scope.DirectoryPath, "srv_o1_e2e");
+        Directory.CreateDirectory(srcDir);
+        Directory.CreateDirectory(Path.Combine(srvDir, "site"));
+
+        const string oldPayload = "OLD_SERVER_V1_DATA";
+        const string newPayload = "NEW_O1_E2E_PUBLISHED_CONTENT_V2";
+        string localFile = Path.Combine(srcDir, "o1_e2e.txt");
+        File.WriteAllText(localFile, newPayload, new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(srvDir, "site", "o1_e2e.txt"), oldPayload, new UTF8Encoding(false));
+        string expectedSha = Sha(newPayload);
+
+        var prevLock = PlatformServices.CrossProcessLock;
+        string phase = "initial";
+        bool seenPreSwapMainProbe = false;
+        bool resumeRntoDone = false;
+        int faultArmed = 0;
+        int storCount = 0;
+        int rntoCount = 0;
+        int deleCount = 0;
+
+        var (listener, port, loop, srvCts) = StartMinimalLoopbackFtpServer(
+            srvDir,
+            onCmd: (cmd, arg) =>
+            {
+                if (cmd == "STOR")
+                {
+                    Interlocked.Increment(ref storCount);
+                }
+                else if (cmd == "RNTO")
+                {
+                    Interlocked.Increment(ref rntoCount);
+                    if (arg.Contains(".ftpdxold", StringComparison.OrdinalIgnoreCase))
+                    {
+                        phase = "staged_old_wait_preswap";
+                    }
+                    else if (phase == "resume_allow_rnto_fail_post_verify" &&
+                             arg.Trim().EndsWith("/o1_e2e.txt", StringComparison.Ordinal))
+                    {
+                        resumeRntoDone = true;
+                    }
+                }
+                else if (cmd == "DELE")
+                {
+                    Interlocked.Increment(ref deleCount);
+                }
+            },
+            customReply: (cmd, relPath) =>
+            {
+                if (phase == "staged_old_wait_preswap")
+                {
+                    // After EnsureMainStillAbsentBeforeFinalSwapAsync has probed MAIN (seenPreSwapMainProbe == true),
+                    // the next MLST on .ftpdxtmp is deterministically TryRecoverBlockingEntryForReuploadAsync!
+                    if (seenPreSwapMainProbe && cmd == "MLST" && relPath.Contains(".ftpdxtmp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        phase = "resume_allow_rnto_fail_post_verify";
+                        return null;
+                    }
+                    if (cmd is "MLST" or "SIZE" && string.Equals(relPath, "/site/o1_e2e.txt", StringComparison.Ordinal))
+                    {
+                        seenPreSwapMainProbe = true;
+                        return "451 Temp unavailable pre-swap";
+                    }
+                    if (seenPreSwapMainProbe && cmd is "MLSD" or "LIST")
+                    {
+                        return "451 Temp unavailable pre-swap";
+                    }
+                }
+                else if (phase == "resume_allow_rnto_fail_post_verify" && resumeRntoDone)
+                {
+                    if (cmd == "MLST" && string.Equals(relPath, "/site/o1_e2e.txt", StringComparison.Ordinal))
+                    {
+                        if (Interlocked.Exchange(ref faultArmed, 1) == 0)
+                        {
+                            // Allow 1 lock call (UpsertStrict saving defer state), fail 2nd lock call (finally ReleaseClaimStrict)!
+                            PlatformServices.CrossProcessLock = new CountDownTimeoutLockService(prevLock, allowBeforeTimeout: 1);
+                        }
+                        return $"250-Listing {relPath}\r\n type=file; {relPath}\r\n250 End";
+                    }
+                    if (cmd is "SIZE" or "MLSD" or "LIST")
+                    {
+                        return "451 Temp unavailable post-resume-rnto";
+                    }
+                }
+                return null;
+            });
+
+        try
+        {
+            var connInfo = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            await using var engine = new FtpTransferEngine();
+            var logs = new List<string>();
+            await engine.ConnectAsync(connInfo, logs.Add, srvCts.Token);
+            int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
+
+            var uploadTask = engine.UploadPathsAsync(
+                new[] { new LocalSelectionTarget(localFile, IsDirectory: false) },
+                "/site",
+                maxConcurrency: 1,
+                new UploadOverwritePolicy(alwaysOverwrite: true),
+                logs.Add,
+                (_, _, _, _, _) => { },
+                srvCts.Token);
+
+            var finished = await Task.WhenAny(uploadTask, Task.Delay(TimeSpan.FromSeconds(25)));
+            Assert.Same(uploadTask, finished);
+
+            var res = await uploadTask;
+            Assert.True(res.BlockedByJournal);
+            Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, res.JournalFailureKind);
+            Assert.Equal(0, res.Completed);
+            Assert.Equal(0, res.Failed);
+            Assert.Empty(res.Failures);
+            Assert.Equal(1, res.PublishedPendingVerifyCount);
+            Assert.Equal(0, res.PostTransmissionUncertainCount);
+            Assert.Equal(0, res.HeldCount);
+            Assert.Equal(1, res.CanceledCount);
+            Assert.NotNull(res.CanceledItems);
+            var item = Assert.Single(res.CanceledItems!);
+            Assert.Equal(TransferFailureKind.NonRetryableSafetyStop, item.FailureKind);
+            Assert.Equal(SafeUploadOutcome.CommitStateUnknown, item.NonRetryableOutcome);
+            Assert.NotNull(item.SourceIdentity);
+            Assert.Equal(expectedSha, item.SourceIdentity!.Sha256);
+            Assert.Equal(UploadSourceProofState.FullHashProven, item.SourceProofState);
+
+            // Real FTP wire checks: 1 STOR (zero redundant re-upload!), 2 RNTO (MAIN->OLD, TEMP->MAIN), 0 DELE, exact published content!
+            Assert.Equal(1, Volatile.Read(ref storCount));
+            Assert.Equal(2, Volatile.Read(ref rntoCount));
+            Assert.Equal(0, Volatile.Read(ref deleCount));
+            Assert.Equal(newPayload, File.ReadAllText(Path.Combine(srvDir, "site", "o1_e2e.txt"), Encoding.UTF8));
+
+            // Restore lock -> pending claim repair resolves cleanly with zero lifecycle leak
+            PlatformServices.CrossProcessLock = prevLock;
+            Assert.True(UploadRecoveryJournal.PreflightCheckAndMigrateStrict().IsHealthy);
+            Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+
+            await engine.DisconnectAsync();
+        }
+        finally
+        {
+            PlatformServices.CrossProcessLock = prevLock;
+            srvCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(loop, Task.Delay(300)); } catch { }
+        }
+    }
+
+    // =========================================================================
+    // v2.7.40 J1 (Fix Instructions §4 #1): Delayed old Release catch resumes
+    // AFTER a newer same-session claim was BOTH acquired AND fully completed/
+    // released! InFlightReleaseCount MUST keep LatestIssuedToken alive until
+    // old catch finishes, preventing pending revival and retiring cleanly at end.
+    // =========================================================================
+    [Fact]
+    public async Task V2740_J1_DelayedOldCatchAfterNewClaimCompleted_NeverRevivesPending_AndRetiresCleanly()
+    {
+        using var scope = new JournalScope();
+        var prevLock = PlatformServices.CrossProcessLock;
+        const string sameSession = "sess-j1-completed-before-old-catch";
+        int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
+        int baselineActive = UploadRecoveryJournal.ActiveInProcessClaimCount;
+
+        try
+        {
+            var entryA = new UploadJournalEntry
+            {
+                Id = "j1-v2740-catch-after-complete",
+                ResourceKey = Resource,
+                SiteKey = $"{Resource}|0",
+                Host = "journal.test",
+                Port = 21,
+                User = "user",
+                RemotePath = "/site/j1_v2740_c1.txt",
+                State = UploadJournalState.Swapped,
+                ExpectedNewSize = 10
+            };
+            UploadRecoveryJournal.RegisterNewStrict(entryA, out long initTok);
+            UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, initTok);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryA.Id));
+
+            // Gen 1 claim
+            Assert.True(UploadRecoveryJournal.TryClaimForRecoveryStrict(entryA.Id, sameSession, false, out _, out long tok1));
+
+            var oldEnteredCatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var allowOldCatchResume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            UploadRecoveryJournal.OnBeforeReleaseCatchRecordPendingForTest = () =>
+            {
+                UploadRecoveryJournal.OnBeforeReleaseCatchRecordPendingForTest = null;
+                oldEnteredCatch.TrySetResult();
+                allowOldCatchResume.Task.GetAwaiter().GetResult();
+            };
+
+            PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+            var oldReleaseTask = Task.Run(() =>
+            {
+                Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, tok1));
+            });
+
+            await Task.WhenAny(oldEnteredCatch.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.True(oldEnteredCatch.Task.IsCompleted);
+
+            // Lock recovers -> Gen 2 re-claims AND COMPLETES/RELEASES BEFORE old catch resumes!
+            PlatformServices.CrossProcessLock = prevLock;
+            UploadRecoveryJournal.UnmarkActiveInProcess(entryA.Id, tok1);
+            Assert.True(UploadRecoveryJournal.TryClaimForRecoveryStrict(entryA.Id, sameSession, false, out _, out long tok2));
+            Assert.True(tok2 > tok1);
+            UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, tok2);
+
+            // While old Release(tok1) is still paused in catch, InFlightReleaseCount > 0 keeps state alive (preserving LatestIssuedToken == tok2)!
+            Assert.False(UploadRecoveryJournal.IsEntryActiveInProcessForTest(entryA.Id));
+            Assert.True(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryA.Id));
+            Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
+
+            // Resume old catch & finally -> MUST see LatestIssuedToken (tok2) > tok1, NOT revive pending, and IMMEDIATELY retire!
+            allowOldCatchResume.TrySetResult();
+            await oldReleaseTask;
+
+            Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
+            Assert.Equal(baselineActive, UploadRecoveryJournal.ActiveInProcessClaimCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryA.Id));
+        }
+        finally
+        {
+            UploadRecoveryJournal.OnBeforeReleaseCatchRecordPendingForTest = null;
+            PlatformServices.CrossProcessLock = prevLock;
+        }
+    }
+
+    // =========================================================================
+    // v2.7.40 J1 (Fix Instructions §4 #2): Repair snapshot taken for token T1
+    // interleaved with a newer pending repair token T2 recorded before commit
+    // MUST NEVER delete the newer pending token T2!
+    // =========================================================================
+    [Fact]
+    public void V2740_J1_RepairSnapshotInterleavedWithNewerPendingToken_NeverRemovesNewerPending()
+    {
+        using var scope = new JournalScope();
+        var prevLock = PlatformServices.CrossProcessLock;
+        int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
+        try
+        {
+            var entryA = new UploadJournalEntry
+            {
+                Id = "j1-v2740-snap-race",
+                ResourceKey = Resource,
+                SiteKey = $"{Resource}|0",
+                Host = "journal.test",
+                Port = 21,
+                User = "user",
+                RemotePath = "/site/j1_v2740_snap.txt",
+                State = UploadJournalState.OldCleanupPending,
+                ExpectedNewSize = 10
+            };
+            UploadRecoveryJournal.RegisterNewStrict(entryA, out long tok1);
+
+            // Fail release for tok1 -> pending token = tok1
+            PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+            Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, tok1));
+            Assert.Equal(1, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
+            PlatformServices.CrossProcessLock = prevLock;
+
+            // Interleave right AFTER RepairPendingClaimReleasesUnlocked took snapshot (entryA, tok1) and
+            // right BEFORE SaveDocumentStrictUnlocked completes & CommitPendingRepairRemovals runs:
+            // issue a newer generation token tok2 and record a pending repair for tok2!
+            bool interleavedOnce = false;
+            UploadRecoveryJournal.OnBeforeSaveDocumentForTest = () =>
+            {
+                if (interleavedOnce) return;
+                interleavedOnce = true;
+                UploadRecoveryJournal.MarkActiveInProcess(entryA.Id); // issues tok2 > tok1
+                var savedLock = PlatformServices.CrossProcessLock;
+                try
+                {
+                    PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+                    Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id));
+                }
+                finally
+                {
+                    PlatformServices.CrossProcessLock = savedLock;
+                }
+            };
+
+            int repaired = UploadRecoveryJournal.RepairPendingClaimReleasesStrict();
+            UploadRecoveryJournal.OnBeforeSaveDocumentForTest = null;
+
+            Assert.Equal(1, repaired);
+            Assert.True(interleavedOnce);
+            // Stale snapshot (tok1) MUST NOT have deleted the newer pending repair token (tok2)!
+            Assert.Equal(1, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
+            Assert.True(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryA.Id));
+
+            // Subsequent repair cleanly resolves tok2 and retires entryA!
+            UploadRecoveryJournal.RepairPendingClaimReleasesStrict();
+            Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryA.Id));
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+        }
+        finally
+        {
+            UploadRecoveryJournal.OnBeforeSaveDocumentForTest = null;
+            PlatformServices.CrossProcessLock = prevLock;
+        }
+    }
+
+    private sealed class TwoProcessClaimChildSpec
+    {
+        public string SharedJournalDir { get; set; } = "";
+        public string EntryId { get; set; } = "";
+        public string SessionId { get; set; } = "";
+        public string ClaimedFile { get; set; } = "";
+        public string ReleaseGateFile { get; set; } = "";
+        public string ReleasedFile { get; set; } = "";
+    }
+
+    private static string ResolveDotnetExecutableForClaimChildTest()
+    {
+        string? hostPath = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
+        if (!string.IsNullOrWhiteSpace(hostPath) && File.Exists(hostPath)) return hostPath;
+
+        string? dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
+        if (!string.IsNullOrWhiteSpace(dotnetRoot))
+        {
+            string cand = Path.Combine(dotnetRoot, OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet");
+            if (File.Exists(cand)) return cand;
+        }
+
+        string? curProc = Environment.ProcessPath;
+        if (!string.IsNullOrWhiteSpace(curProc) &&
+            Path.GetFileNameWithoutExtension(curProc).Equals("dotnet", StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(curProc))
+        {
+            return curProc;
+        }
+
+        return OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+    }
+
+    // =========================================================================
+    // v2.7.40 R2 (Fix Instructions §4 #3): Independent OS child worker for true
+    // 2-process claim exclusion verification.
+    // =========================================================================
+    [Fact]
+    public async Task V2740_R2_ClaimExclusion_ChildProcessWorker_ExecutesWhenConfigured()
+    {
+        string? specPath = Environment.GetEnvironmentVariable("FTPDX_V2740_CLAIM_CHILD_SPEC");
+        if (string.IsNullOrWhiteSpace(specPath))
+        {
+            // Direct invocation sanity check (not spawned as child)
+            Assert.True(Environment.ProcessId > 0);
+            return;
+        }
+
+        var spec = JsonSerializer.Deserialize<TwoProcessClaimChildSpec>(File.ReadAllText(specPath, Encoding.UTF8))!;
+        string? prevDir = UploadRecoveryJournal.JournalDirectoryOverride;
+        try
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = spec.SharedJournalDir;
+            bool ok = UploadRecoveryJournal.TryClaimForRecoveryStrict(spec.EntryId, spec.SessionId, false, out var claimed, out long tok);
+            Assert.True(ok, "Child process failed to claim dead journal entry.");
+            Assert.NotNull(claimed);
+
+            File.WriteAllText(spec.ClaimedFile, Environment.ProcessId.ToString(CultureInfo.InvariantCulture), new UTF8Encoding(false));
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (!File.Exists(spec.ReleaseGateFile) && sw.Elapsed < TimeSpan.FromSeconds(30))
+            {
+                await Task.Delay(25);
+            }
+            Assert.True(File.Exists(spec.ReleaseGateFile), "Child timed out waiting for parent release gate.");
+
+            UploadRecoveryJournal.ReleaseClaimStrict(spec.EntryId, tok);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(spec.EntryId));
+            File.WriteAllText(spec.ReleasedFile, Environment.ProcessId.ToString(CultureInfo.InvariantCulture), new UTF8Encoding(false));
+        }
+        finally
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = prevDir;
+        }
+    }
+
+    // =========================================================================
+    // v2.7.40 R2 (Fix Instructions §4 #3): True 2-OS-process claim exclusion!
+    // Spawns a genuinely independent OS process (verified distinct PID) that
+    // claims an entry; parent verifies Live liveness & claim rejection while
+    // child holds ownership, then verifies parent claims cleanly after release.
+    // =========================================================================
+    [Fact]
+    public async Task V2740_R2_TwoIndependentOsProcesses_ClaimExclusion_BlocksSecondPidUntilLegitimateRelease()
+    {
+        using var scope = new JournalScope();
+        int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
+        const string entryId = "v2740-xproc-claim-entry";
+
+        var seed = new UploadJournalEntry
+        {
+            Id = entryId,
+            ResourceKey = Resource,
+            SiteKey = $"{Resource}|0",
+            Host = "journal.test",
+            Port = 21,
+            User = "user",
+            RemotePath = "/site/xproc_claim.txt",
+            State = UploadJournalState.Swapped,
+            ExpectedNewSize = 32
+        };
+        UploadRecoveryJournal.RegisterNewStrict(seed, out long initTok);
+        UploadRecoveryJournal.ReleaseClaimStrict(seed.Id, initTok);
+        Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryId));
+
+        string specPath = Path.Combine(scope.DirectoryPath, "claim_child_spec.json");
+        string claimedFile = Path.Combine(scope.DirectoryPath, "child.claimed");
+        string releaseGateFile = Path.Combine(scope.DirectoryPath, "parent.release_gate");
+        string releasedFile = Path.Combine(scope.DirectoryPath, "child.released");
+        string childResDir = Path.Combine(scope.DirectoryPath, "vstest_claim_child");
+        Directory.CreateDirectory(childResDir);
+
+        File.WriteAllText(specPath, JsonSerializer.Serialize(new TwoProcessClaimChildSpec
+        {
+            SharedJournalDir = scope.DirectoryPath,
+            EntryId = entryId,
+            SessionId = "child-sess-v2740",
+            ClaimedFile = claimedFile,
+            ReleaseGateFile = releaseGateFile,
+            ReleasedFile = releasedFile
+        }), new UTF8Encoding(false));
+
+        string dotnetExe = ResolveDotnetExecutableForClaimChildTest();
+        string testDll = typeof(Schema13UpgradeCompatibilityTests).Assembly.Location;
+        Assert.True(File.Exists(testDll), $"Test assembly not found: {testDll}");
+
+        var psi = new System.Diagnostics.ProcessStartInfo(dotnetExe)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        psi.ArgumentList.Add("vstest");
+        psi.ArgumentList.Add(testDll);
+        psi.ArgumentList.Add("--TestCaseFilter:FullyQualifiedName~V2740_R2_ClaimExclusion_ChildProcessWorker_ExecutesWhenConfigured");
+        psi.ArgumentList.Add("--logger:console;verbosity=minimal");
+        psi.ArgumentList.Add($"--ResultsDirectory:{childResDir}");
+        psi.Environment["FTPDX_V2740_CLAIM_CHILD_SPEC"] = specPath;
+
+        using var child = System.Diagnostics.Process.Start(psi) ?? throw new InvalidOperationException("Failed to start child vstest process.");
+        var outTask = child.StandardOutput.ReadToEndAsync();
+        var errTask = child.StandardError.ReadToEndAsync();
+        try
+        {
+            var waitClaim = System.Diagnostics.Stopwatch.StartNew();
+            while (!File.Exists(claimedFile) && waitClaim.Elapsed < TimeSpan.FromSeconds(45))
+            {
+                if (child.HasExited) break;
+                await Task.Delay(30);
+            }
+            Assert.True(File.Exists(claimedFile), $"Child did not claim entry in time. HasExited={child.HasExited}");
+
+            int childPid = int.Parse(File.ReadAllText(claimedFile, Encoding.UTF8).Trim(), CultureInfo.InvariantCulture);
+            Assert.NotEqual(Environment.ProcessId, childPid);
+
+            // While independent child OS process holds the claim, parent MUST see Live owner & be REJECTED!
+            var diskEntry = Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(Resource));
+            Assert.Equal(childPid, diskEntry.OwnerProcessId);
+            Assert.Equal(OwnerLivenessState.Live, UploadRecoveryJournal.GetOwnerLiveness(diskEntry));
+            Assert.False(UploadRecoveryJournal.TryClaimForRecoveryStrict(entryId, "parent-sess-v2740", false, out _, out _));
+
+            // Allow child to legitimately release and exit
+            File.WriteAllText(releaseGateFile, "RELEASE", new UTF8Encoding(false));
+            bool exited = child.WaitForExit(60_000);
+            string stdout = await outTask;
+            string stderr = await errTask;
+            Assert.True(exited, $"Child process timed out on exit. stdout={stdout}\nstderr={stderr}");
+            Assert.True(child.ExitCode == 0, $"Child process failed (exit={child.ExitCode}). stdout={stdout}\nstderr={stderr}");
+            Assert.True(File.Exists(releasedFile));
+
+            // After child legitimately released, parent MUST claim & release cleanly with zero lifecycle leak!
+            Assert.True(UploadRecoveryJournal.TryClaimForRecoveryStrict(entryId, "parent-sess-v2740", false, out var parentClaimed, out long parentTok));
+            Assert.NotNull(parentClaimed);
+            Assert.Equal(Environment.ProcessId, parentClaimed!.OwnerProcessId);
+            UploadRecoveryJournal.ReleaseClaimStrict(entryId, parentTok);
+
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryId));
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+        }
+        finally
+        {
+            if (!File.Exists(releaseGateFile))
+            {
+                try { File.WriteAllText(releaseGateFile, "ABORT", new UTF8Encoding(false)); } catch { }
+            }
+            if (!child.HasExited)
+            {
+                try { child.Kill(entireProcessTree: true); } catch { }
+            }
+        }
+    }
+
+    // =========================================================================
+    // v2.7.40 F4 (Fix Instructions §4 #4): Concurrent multi-thread Begin/End
+    // batch scopes with REAL journal/ownership data & WAL + End lock timeout
+    // failure + recovery on subsequent Begin/End!
+    // =========================================================================
+    [Fact]
+    public async Task V2740_F4_ConcurrentMultiThreadBatchScopes_WithRealDataWalAndEndFailure_RecoversCleanly()
+    {
+        using var scope = new JournalScope();
+        string dlMapDir = Path.Combine(scope.DirectoryPath, "dl_map_conc_f4");
+        string dlRoot = Path.Combine(scope.DirectoryPath, "dl_root_conc_f4");
+        Directory.CreateDirectory(dlMapDir);
+        Directory.CreateDirectory(dlRoot);
+
+        string? prevMap = DownloadPathOwnershipMap.MapDirectoryOverride;
+        var prevLock = PlatformServices.CrossProcessLock;
+        int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
+        try
+        {
+            DownloadPathOwnershipMap.MapDirectoryOverride = dlMapDir;
+
+            // (1) UploadRecoveryJournal: 4 concurrent threads overlapping BeginBatchScope / writes / EndBatchScope
+            using (var ulStartGate = new ManualResetEventSlim(false))
+            {
+                var ulTasks = new List<Task>();
+                for (int t = 0; t < 4; t++)
+                {
+                    int tid = t;
+                    ulTasks.Add(Task.Run(() =>
+                    {
+                        ulStartGate.Wait();
+                        using (UploadRecoveryJournal.BeginBatchScope())
+                        {
+                            for (int i = 0; i < 8; i++)
+                            {
+                                var e = new UploadJournalEntry
+                                {
+                                    Id = $"f4-conc-ul-t{tid}-i{i}",
+                                    ResourceKey = Resource,
+                                    SiteKey = $"{Resource}|0",
+                                    Host = "journal.test",
+                                    Port = 21,
+                                    User = "user",
+                                    RemotePath = $"/site/f4_t{tid}_i{i}.txt",
+                                    State = UploadJournalState.TempUploadPending,
+                                    ExpectedNewSize = 10
+                                };
+                                UploadRecoveryJournal.RegisterNewStrict(e, out long tok);
+                                UploadRecoveryJournal.RemoveStrict(e.Id);
+                                UploadRecoveryJournal.UnmarkActiveInProcess(e.Id, tok);
+                            }
+                        }
+                    }));
+                }
+                ulStartGate.Set();
+                await Task.WhenAll(ulTasks);
+            }
+            Assert.Equal(0, UploadRecoveryJournal.ActiveBatchScopeDepthForTest);
+            Assert.False(UploadRecoveryJournal.HasPendingBatchFinalizationForTest);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+
+            // Inject End lock failure with real uncompacted entry -> recover on next Begin/End
+            var ulHandle = UploadRecoveryJournal.BeginBatchScope();
+            var keptEntry = new UploadJournalEntry
+            {
+                Id = "f4-conc-ul-kept",
+                ResourceKey = Resource,
+                SiteKey = $"{Resource}|0",
+                Host = "journal.test",
+                Port = 21,
+                User = "user",
+                RemotePath = "/site/f4_kept.txt",
+                State = UploadJournalState.TempUploadPending,
+                ExpectedNewSize = 12
+            };
+            UploadRecoveryJournal.RegisterNewStrict(keptEntry, out long keptTok);
+            UploadRecoveryJournal.UnmarkActiveInProcess(keptEntry.Id, keptTok);
+
+            PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+            Assert.Throws<NonRetryableTransferException>(() => ulHandle.Dispose());
+            Assert.Equal(0, UploadRecoveryJournal.ActiveBatchScopeDepthForTest);
+            Assert.True(UploadRecoveryJournal.HasPendingBatchFinalizationForTest);
+
+            PlatformServices.CrossProcessLock = prevLock;
+            using (UploadRecoveryJournal.BeginBatchScope()) { }
+            Assert.Equal(0, UploadRecoveryJournal.ActiveBatchScopeDepthForTest);
+            Assert.False(UploadRecoveryJournal.HasPendingBatchFinalizationForTest);
+            Assert.Contains(UploadRecoveryJournal.LoadForResourceStrict(Resource), x => x.Id == keptEntry.Id);
+            UploadRecoveryJournal.RemoveStrict(keptEntry.Id);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+
+            // (2) DownloadPathOwnershipMap: 4 concurrent threads overlapping BeginBatchCommitScope / real file commits / Dispose
+            string resKey = "ftp://127.0.0.1:21|f4conc";
+            using (var dlStartGate = new ManualResetEventSlim(false))
+            {
+                var dlTasks = new List<Task>();
+                for (int t = 0; t < 4; t++)
+                {
+                    int tid = t;
+                    dlTasks.Add(Task.Run(() =>
+                    {
+                        dlStartGate.Wait();
+                        using (DownloadPathOwnershipMap.BeginBatchCommitScope())
+                        {
+                            for (int i = 0; i < 4; i++)
+                            {
+                                string tmp = Path.Combine(dlRoot, $"t{tid}_i{i}.part");
+                                string dst = Path.Combine(dlRoot, $"t{tid}_i{i}.txt");
+                                File.WriteAllText(tmp, $"DL_CONC_{tid}_{i}", new UTF8Encoding(false));
+                                DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+                                    dlRoot, dst, $"/t{tid}_i{i}.txt", resKey, false,
+                                    (d, ow) => File.Move(tmp, d, overwrite: ow),
+                                    candidateExistedBeforeDownload: false);
+                            }
+                        }
+                    }));
+                }
+                dlStartGate.Set();
+                await Task.WhenAll(dlTasks);
+            }
+            Assert.Equal(0, DownloadPathOwnershipMap.ActiveBatchCommitScopeDepthForTest);
+            Assert.False(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+            var dlSnap = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
+            Assert.Equal(16, dlSnap.Entries.Count);
+
+            // Inject End lock timeout on DL scope with a real file commit -> recover on next Begin/End!
+            var dlHandle = DownloadPathOwnershipMap.BeginBatchCommitScope();
+            string tmpLast = Path.Combine(dlRoot, "last_f4.part");
+            string dstLast = Path.Combine(dlRoot, "last_f4.txt");
+            File.WriteAllText(tmpLast, "DL_CONC_LAST", new UTF8Encoding(false));
+            DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+                dlRoot, dstLast, "/last_f4.txt", resKey, false,
+                (d, ow) => File.Move(tmpLast, d, overwrite: ow),
+                candidateExistedBeforeDownload: false);
+
+            PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
+            Assert.Throws<TimeoutException>(() => dlHandle.Dispose());
+            Assert.Equal(0, DownloadPathOwnershipMap.ActiveBatchCommitScopeDepthForTest);
+            Assert.True(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+
+            PlatformServices.CrossProcessLock = prevLock;
+            using (DownloadPathOwnershipMap.BeginBatchCommitScope()) { }
+            Assert.Equal(0, DownloadPathOwnershipMap.ActiveBatchCommitScopeDepthForTest);
+            Assert.False(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+            var dlSnapFinal = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
+            Assert.Equal(17, dlSnapFinal.Entries.Count);
+        }
+        finally
+        {
+            PlatformServices.CrossProcessLock = prevLock;
+            DownloadPathOwnershipMap.MapDirectoryOverride = prevMap;
+        }
+    }
+
     private static (TcpListener Listener, int Port, Task Loop, CancellationTokenSource Cts) StartMinimalLoopbackFtpServer(
         string serverRoot,
         Action<string, string>? onCmd = null,

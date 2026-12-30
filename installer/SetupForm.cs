@@ -2469,9 +2469,43 @@ public class SetupForm : Form
         ApplyDpiMetrics();
         FitWindowToContent(centerOnScreen: false);
     }
+    internal Label HeaderSubtitleLabelForTest => _lblSubtitle;
+    internal Label DirStatusLabelForTest => _lblDirStatus;
+    internal Control ProgressBarForTest => _progressBar;
+    internal TextBox LogTextBoxForTest => _txtLog;
+    internal Rectangle GetControlBoundsInHeaderPanelForTest(Control ctrl)
+    {
+        int x = ctrl.Left;
+        int y = ctrl.Top;
+        Control? cur = ctrl.Parent;
+        while (cur != null && !ReferenceEquals(cur, _headerPanel))
+        {
+            x += cur.Left;
+            y += cur.Top;
+            cur = cur.Parent;
+        }
+        return new Rectangle(x, y, ctrl.Width, ctrl.Height);
+    }
+    internal void SwitchToRunningStageForTest()
+    {
+        SwitchStage(SetupStage.Running);
+        ApplyLocalization();
+    }
     internal void SwitchToCompletedStageForTest()
     {
         SwitchStage(SetupStage.Completed);
+        ApplyLocalization();
+    }
+    internal void SetInstallDirTextForTest(string pathText)
+    {
+        _txtInstallDir.Text = pathText;
+        RefreshDirectoryStatus();
+        UpdateWrapWidths();
+        PerformLayout();
+    }
+    internal void ToggleLanguageForTest()
+    {
+        _isJapanese = !_isJapanese;
         ApplyLocalization();
     }
 }

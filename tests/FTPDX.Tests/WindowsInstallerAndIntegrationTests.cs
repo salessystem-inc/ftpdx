@@ -2211,4 +2211,82 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
             }
         }
     }
+
+    [Fact]
+    public void V2740_SetupForm_HeaderRunningLongPathAndLiveLanguageToggle_NeverClipsOrOverlaps()
+    {
+        foreach (bool uninstallMode in new[] { false, true })
+        {
+            using var form = new SetupForm(uninstallMode, isJapanese: true);
+            form.FitWindowToContentForTest();
+
+            void AssertHeaderAndFooter(string tag)
+            {
+                var header = form.HeaderPanelForTest;
+                var content = form.ContentHostForTest;
+                var footer = form.FooterPanelForTest;
+                var subtitle = form.HeaderSubtitleLabelForTest;
+                var subRect = form.GetControlBoundsInHeaderPanelForTest(subtitle);
+
+                Assert.True(header.Height > 0 && header.Bottom <= content.Top + 100,
+                    $"[{tag}] Header bounds invalid: header={header.Bounds}, content={content.Bounds}");
+                Assert.True(subRect.Width > 0 && subRect.Height > 0,
+                    $"[{tag}] Header subtitle must have positive size: {subRect}");
+                Assert.True(subRect.Top >= 0 && subRect.Bottom <= header.ClientSize.Height,
+                    $"[{tag}] Header subtitle {subRect} clipped by header height {header.ClientSize.Height}");
+
+                Assert.True(footer.Bottom <= form.ClientSize.Height,
+                    $"[{tag}] Footer.Bottom ({footer.Bottom}) exceeds ClientSize.Height ({form.ClientSize.Height})");
+                Assert.False(content.Bounds.IntersectsWith(footer.Bounds),
+                    $"[{tag}] ContentHost ({content.Bounds}) overlaps FooterPanel ({footer.Bounds})");
+
+                var hintRect = form.GetControlBoundsInFooterPanelForTest(form.FooterHintLabelForTest);
+                var primRect = form.GetControlBoundsInFooterPanelForTest(form.PrimaryButtonForTest);
+                Assert.True(hintRect.Top >= 0 && hintRect.Bottom <= footer.ClientSize.Height,
+                    $"[{tag}] Footer hint {hintRect} clipped by footer {footer.ClientSize}");
+                Assert.True(primRect.Top >= 0 && primRect.Bottom <= footer.ClientSize.Height,
+                    $"[{tag}] Primary button {primRect} clipped by footer {footer.ClientSize}");
+                Assert.False(hintRect.IntersectsWith(primRect),
+                    $"[{tag}] Footer hint {hintRect} overlaps primary button {primRect}");
+            }
+
+            string prefix = uninstallMode ? "uninstall" : "install";
+            // (1) Normal & narrow width header + footer checks
+            form.ApplyLayoutForTest(740, 620);
+            AssertHeaderAndFooter($"{prefix}/ja/740x620");
+            form.ApplyLayoutForTest(420, 520);
+            AssertHeaderAndFooter($"{prefix}/ja/420x520");
+
+            // (2) Live language switch JA -> EN -> JA at narrow and normal width
+            form.ToggleLanguageForTest();
+            AssertHeaderAndFooter($"{prefix}/en-live/420x520");
+            form.ApplyLayoutForTest(740, 620);
+            AssertHeaderAndFooter($"{prefix}/en-live/740x620");
+            form.ToggleLanguageForTest();
+            AssertHeaderAndFooter($"{prefix}/ja-back/740x620");
+
+            // (3) Long path & invalid path error message wrapping (install mode)
+            if (!uninstallMode)
+            {
+                form.SetInstallDirTextForTest(@"C:\Users\very_long_username_for_installer_layout_check\AppData\Local\Programs\EnterpriseFolder\FTPDX_Custom_Install_Target_2026");
+                AssertHeaderAndFooter($"{prefix}/long-path");
+                Assert.True(form.DirStatusLabelForTest.Height > 0);
+
+                form.SetInstallDirTextForTest(@"C:\Windows\System32\FTPDX_Blocked_System_Path");
+                AssertHeaderAndFooter($"{prefix}/error-path");
+                Assert.True(form.DirStatusLabelForTest.Height > 0);
+            }
+
+            // (4) Running stage (progress bar + log box + footer non-overlap)
+            form.SwitchToRunningStageForTest();
+            form.ApplyLayoutForTest(740, 620);
+            AssertHeaderAndFooter($"{prefix}/running/740x620");
+            Assert.True(form.ProgressBarForTest.Height > 0);
+            Assert.True(form.LogTextBoxForTest.Height > 40, $"[{prefix}/running] LogTextBox collapsed: Height={form.LogTextBoxForTest.Height}");
+
+            form.ApplyLayoutForTest(420, 520);
+            AssertHeaderAndFooter($"{prefix}/running/420x520");
+            Assert.True(form.LogTextBoxForTest.Height > 20, $"[{prefix}/running-narrow] LogTextBox collapsed: Height={form.LogTextBoxForTest.Height}");
+        }
+    }
 }
