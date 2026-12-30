@@ -1083,6 +1083,15 @@ internal static class UploadRecoveryJournal
             return LocalClaimStates.TryGetValue(entryId, out var st) && st.ActiveToken > 0;
         }
     }
+
+    internal static bool IsEntryTrackedInClaimLifecycleForTest(string entryId)
+    {
+        if (string.IsNullOrWhiteSpace(entryId)) return false;
+        lock (LocalClaimSync)
+        {
+            return LocalClaimStates.ContainsKey(entryId);
+        }
+    }
     private static readonly AsyncLocal<Action<TimeSpan>?> CurrentLockWaitObserver = new();
     private static readonly AsyncLocal<Action<TimeSpan>?> CurrentJournalOpObserver = new();
     private static bool _batchBackupSeeded;

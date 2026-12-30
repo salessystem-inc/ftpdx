@@ -2128,4 +2128,87 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         Assert.NotNull(freshZeroLag);
         Assert.Equal(0.0, freshZeroLag!.Value.TotalSeconds, 3);
     }
+
+    [Fact]
+    public void V2739_SetupForm_FooterLayout_NeverClipsHintOrSecondaryButtonAcrossNormalNarrowLanguagesAndModes()
+    {
+        foreach (bool uninstallMode in new[] { false, true })
+        {
+            foreach (bool isJapanese in new[] { true, false })
+            {
+                using var form = new SetupForm(uninstallMode, isJapanese);
+                form.FitWindowToContentForTest();
+
+                void AssertFooterInvariants(string tag, bool expectSideBySideButtons, bool expectSecondaryVisible)
+                {
+                    var footer = form.FooterPanelForTest;
+                    var content = form.ContentHostForTest;
+                    var hint = form.FooterHintLabelForTest;
+                    var primary = form.PrimaryButtonForTest;
+                    var secondary = form.SecondaryButtonForTest;
+
+                    Assert.True(footer.Bottom <= form.ClientSize.Height,
+                        $"[{tag}] FooterPanel.Bottom ({footer.Bottom}) exceeds form ClientSize.Height ({form.ClientSize.Height})");
+                    Assert.False(content.Bounds.IntersectsWith(footer.Bounds),
+                        $"[{tag}] ContentHost ({content.Bounds}) overlaps FooterPanel ({footer.Bounds})");
+
+                    var hintRect = form.GetControlBoundsInFooterPanelForTest(hint);
+                    var primRect = form.GetControlBoundsInFooterPanelForTest(primary);
+                    Assert.True(hintRect.Width > 0 && hintRect.Height > 0, $"[{tag}] Footer hint must have positive bounds, got {hintRect}");
+                    Assert.True(hintRect.Left >= 0 && hintRect.Right <= footer.ClientSize.Width,
+                        $"[{tag}] Footer hint horizontal bounds {hintRect} exceed footer width {footer.ClientSize.Width}");
+                    Assert.True(hintRect.Top >= 0 && hintRect.Bottom <= footer.ClientSize.Height,
+                        $"[{tag}] Footer hint vertical bounds {hintRect} clipped by footer height {footer.ClientSize.Height}");
+
+                    Assert.True(primRect.Width > 0 && primRect.Height > 0, $"[{tag}] Primary button must have positive bounds, got {primRect}");
+                    Assert.True(primRect.Left >= 0 && primRect.Right <= footer.ClientSize.Width,
+                        $"[{tag}] Primary button horizontal bounds {primRect} exceed footer width {footer.ClientSize.Width}");
+                    Assert.True(primRect.Top >= 0 && primRect.Bottom <= footer.ClientSize.Height,
+                        $"[{tag}] Primary button vertical bounds {primRect} clipped by footer height {footer.ClientSize.Height}");
+                    Assert.False(hintRect.IntersectsWith(primRect),
+                        $"[{tag}] Footer hint {hintRect} overlaps primary button {primRect}");
+
+                    Assert.Equal(expectSecondaryVisible, form.IsSecondaryButtonShownForStageForTest);
+                    if (expectSecondaryVisible)
+                    {
+                        var secRect = form.GetControlBoundsInFooterPanelForTest(secondary);
+                        Assert.True(secRect.Left >= 0 && secRect.Right <= footer.ClientSize.Width,
+                            $"[{tag}] Secondary button horizontal bounds {secRect} exceed footer width {footer.ClientSize.Width}");
+                        Assert.True(secRect.Top >= 0 && secRect.Bottom <= footer.ClientSize.Height,
+                            $"[{tag}] Secondary button vertical bounds {secRect} clipped by footer height {footer.ClientSize.Height}");
+                        Assert.False(hintRect.IntersectsWith(secRect),
+                            $"[{tag}] Footer hint {hintRect} overlaps secondary button {secRect}");
+                        Assert.False(primRect.IntersectsWith(secRect),
+                            $"[{tag}] Primary button {primRect} overlaps secondary button {secRect}");
+
+                        if (expectSideBySideButtons)
+                        {
+                            // Normal desktop width MUST keep Cancel & Install side-by-side on 1 row (never wrapped onto row 2!)
+                            Assert.True(Math.Abs(primRect.Top - secRect.Top) <= 4,
+                                $"[{tag}] Primary ({primRect}) and Secondary ({secRect}) wrapped onto different rows!");
+                            Assert.True(secRect.Right < primRect.Left,
+                                $"[{tag}] Secondary ({secRect}) should be to the left of Primary ({primRect})");
+                        }
+                    }
+                }
+
+                string label = $"uninstall={uninstallMode},ja={isJapanese}";
+                // (1) Startup fitted window
+                AssertFooterInvariants($"{label}/startup", expectSideBySideButtons: form.ClientSize.Width >= 600, expectSecondaryVisible: true);
+
+                // (2) Explicit normal desktop width (740x620)
+                form.ApplyLayoutForTest(740, 620);
+                AssertFooterInvariants($"{label}/740x620", expectSideBySideButtons: true, expectSecondaryVisible: true);
+
+                // (3) Narrow / high-DPI equivalent stacked width (420x520)
+                form.ApplyLayoutForTest(420, 520);
+                AssertFooterInvariants($"{label}/420x520", expectSideBySideButtons: false, expectSecondaryVisible: true);
+
+                // (4) Completed stage (secondary button hidden)
+                form.ApplyLayoutForTest(740, 620);
+                form.SwitchToCompletedStageForTest();
+                AssertFooterInvariants($"{label}/completed", expectSideBySideButtons: false, expectSecondaryVisible: false);
+            }
+        }
+    }
 }

@@ -1,3 +1,23 @@
+## [2.7.39] - 2026-12-30
+
+### Windows セットアップ画面（インストーラー）下部フッター文字見切れ・ボタン誤折り返し修正
+- **`installer/SetupForm.cs`**:
+  - 2 列横並び表示時に `_footerButtons`（`FlowLayoutPanel`）の `WrapContents = false` を明示設定し、`TableLayoutPanel` の `AutoSize` 列計測で「キャンセル」ボタンが「インストール開始」ボタンの下へ 2 段折り返しされて左側のヒント文（`管理者権限不要・ユーザー領域へ安全に配置`）が下端で切れる不具合を解消。
+  - `_footerPanel` および `_headerPanel` の高さを `AutoSize = true`＋`Dock = Fill` 子要素任せにせず、実フォント・DPI 計測値（`GetPreferredSize`）＋上下余白＋安全マージンから決定論的に明示設定する構成へ統一（100%〜250% DPI・通常幅／狭幅スタック・日英切替・設定／完了・アンインストール画面のすべてで見切れ・重なりを防止）。
+  - `SwitchStage()` と `ApplyLocalization()` でも `UpdateWrapWidths()` を即時実行し、画面遷移や言語切替時のフッター・ヘッダー高さを自動追従。
+- **`tests/FTPDX.Tests/FTPDX.Tests.csproj` / `WindowsInstallerAndIntegrationTests.cs`**:
+  - `installer/SetupForm.cs` をテストプロジェクトへリンクし、実 WinForms HWND でインストール／アンインストール × 日英 × 通常幅／狭幅／完了画面のフッター文字・ボタン見切れゼロ・横並び維持を検証する回帰テスト `V2739_SetupForm_FooterLayout_NeverClipsHintOrSecondaryButtonAcrossNormalNarrowLanguagesAndModes` を追加（Windows テスト 47 → 48 件、Core 1,037 件・Schema 14・v2.7.37/v2.7.38 の全修正は非変更維持）。
+
+## [2.7.38] - 2026-12-30
+
+### J1 ライフサイクル回収テストのベースライン相対検証・ID 個別検証化＆ `V2737_J1_C3` 例外型整合（Core 1,037 件全合格対応）
+- **`src/FTPDX.Core/UploadRecoveryJournal.cs`**:
+  - 読取専用診断ヘルパー `IsEntryTrackedInClaimLifecycleForTest(string entryId)` を追加（本番ロジック・Schema 14・J1/R2 退役アルゴリズムは v2.7.37 から非変更。辞書のクリア用テストヘルパーは追加しない）。
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - 同一 xUnit プロセス内の先行テスト群が中断シミュレーションのため解放せずに登録した静的 claim 件数（基準値）に影響されないよう、J1/R1/O1/R2-T04 の 7 テストを「テスト開始時 `baselineTracked` からの増分 0（`TrackedClaimLifecycleCount == baselineTracked`）」および「テスト生成 ID 個別の `IsEntryTrackedInClaimLifecycleForTest(id) == false`」の二重検証へ強化。
+  - `V2737_J1_C3` で `OnBeforeSaveDocumentForTest` の保存失敗時に `SaveDocumentStrictUnlocked` が直接送出する例外型に合わせて `Assert.Throws<IOException>` へ整合。
+- v2.7.37 の J1・O1・R1/R2 本番修正、Schema 14、保全マニフェスト Schema 3 はすべて維持。
+
 ## [2.7.37] - 2026-12-29
 
 ### v2.7.36 徹底レビュー指摘 J1 (P2) 完了済み世代管理記録の安全な自動退役・O1 公開後 `finally` 例外境界補強＆実経路統合試験拡充

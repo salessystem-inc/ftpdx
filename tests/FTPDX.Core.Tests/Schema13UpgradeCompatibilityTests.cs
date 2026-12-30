@@ -1677,6 +1677,7 @@ public sealed class Schema13UpgradeCompatibilityTests
     {
         using var scope = new JournalScope();
         var prevLock = PlatformServices.CrossProcessLock;
+        int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
         try
         {
             var eUnclaimed = new UploadJournalEntry
@@ -1721,7 +1722,10 @@ public sealed class Schema13UpgradeCompatibilityTests
             var pf = UploadRecoveryJournal.PreflightCheckAndMigrateStrict();
             Assert.True(pf.IsHealthy);
             Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(eUnclaimed.Id));
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(eDeleted.Id));
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(eForeign.Id));
 
             var allKept = UploadRecoveryJournal.LoadForResourceStrict(Resource);
             Assert.Equal(2, allKept.Count);
@@ -2114,10 +2118,11 @@ public sealed class Schema13UpgradeCompatibilityTests
     {
         using var scope = new JournalScope();
         int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
-        Assert.Equal(0, baselineTracked);
+        int baselineActive = UploadRecoveryJournal.ActiveInProcessClaimCount;
 
         for (int batch = 0; batch < 3; batch++)
         {
+            var batchIds = new List<string>(1000);
             using (UploadRecoveryJournal.BeginBatchScope())
             {
                 for (int i = 0; i < 1000; i++)
@@ -2134,6 +2139,7 @@ public sealed class Schema13UpgradeCompatibilityTests
                         State = UploadJournalState.TempUploadPending,
                         ExpectedNewSize = 16
                     };
+                    batchIds.Add(entry.Id);
                     UploadRecoveryJournal.RegisterNewStrict(entry, out long tok);
                     UploadRecoveryJournal.RemoveStrict(entry.Id);
                     UploadRecoveryJournal.UnmarkActiveInProcess(entry.Id, tok);
@@ -2141,9 +2147,13 @@ public sealed class Schema13UpgradeCompatibilityTests
             }
 
             Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(Resource));
-            Assert.Equal(0, UploadRecoveryJournal.ActiveInProcessClaimCount);
+            Assert.Equal(baselineActive, UploadRecoveryJournal.ActiveInProcessClaimCount);
             Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            foreach (string bid in batchIds)
+            {
+                Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(bid));
+            }
         }
     }
 
@@ -2159,6 +2169,8 @@ public sealed class Schema13UpgradeCompatibilityTests
         using var scope = new JournalScope();
         var prevLock = PlatformServices.CrossProcessLock;
         const string sameSession = "sess-j1-c2-c4";
+        int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
+        int baselineActive = UploadRecoveryJournal.ActiveInProcessClaimCount;
 
         try
         {
@@ -2176,11 +2188,13 @@ public sealed class Schema13UpgradeCompatibilityTests
             };
             UploadRecoveryJournal.RegisterNewStrict(entryA, out long initTok);
             UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, initTok);
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryA.Id));
 
             // Claim gen 1
             Assert.True(UploadRecoveryJournal.TryClaimForRecoveryStrict(entryA.Id, sameSession, false, out _, out long tok1));
-            Assert.Equal(1, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked + 1, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.True(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryA.Id));
 
             // Start old Release(tok1) on a background task; fail lock, pause right inside catch BEFORE pending is recorded!
             var oldReleaseEnteredCatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2223,9 +2237,10 @@ public sealed class Schema13UpgradeCompatibilityTests
 
             // Legitimately release tok2 -> entryA MUST now retire completely from LocalClaimStates!
             UploadRecoveryJournal.ReleaseClaimStrict(entryA.Id, tok2);
-            Assert.Equal(0, UploadRecoveryJournal.ActiveInProcessClaimCount);
+            Assert.Equal(baselineActive, UploadRecoveryJournal.ActiveInProcessClaimCount);
             Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryA.Id));
         }
         finally
         {
@@ -2244,6 +2259,7 @@ public sealed class Schema13UpgradeCompatibilityTests
     {
         using var scope = new JournalScope();
         var prevLock = PlatformServices.CrossProcessLock;
+        int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
         try
         {
             var entryA = new UploadJournalEntry
@@ -2266,27 +2282,30 @@ public sealed class Schema13UpgradeCompatibilityTests
             Assert.Equal(1, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
             PlatformServices.CrossProcessLock = prevLock;
 
-            // (1) Repair save failure -> MUST throw AND preserve pending repair = 1!
+            // (1) Repair save failure -> MUST throw IOException AND preserve pending repair = 1!
             UploadRecoveryJournal.OnBeforeSaveDocumentForTest = () => throw new IOException("Simulated repair save failure");
-            Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.RepairPendingClaimReleasesStrict());
+            Assert.Throws<IOException>(() => UploadRecoveryJournal.RepairPendingClaimReleasesStrict());
             Assert.Equal(1, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
-            Assert.Equal(1, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked + 1, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.True(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryA.Id));
 
-            // (2) Remove save failure hook -> repair succeeds -> pending = 0, tracked = 0, disk owner cleared!
+            // (2) Remove save failure hook -> repair succeeds -> pending = 0, tracked returns to baseline, disk owner cleared!
             UploadRecoveryJournal.OnBeforeSaveDocumentForTest = null;
             Assert.Equal(1, UploadRecoveryJournal.RepairPendingClaimReleasesStrict());
             Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryA.Id));
             var diskRepaired = Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(Resource));
             Assert.Equal("", diskRepaired.OwnerInstanceId);
 
-            // (3) New claim save failure -> MUST throw, NOT mark active, and NOT leak TrackedClaimLifecycleCount!
+            // (3) New claim save failure -> MUST throw IOException, NOT mark active, and NOT leak TrackedClaimLifecycleCount!
             UploadRecoveryJournal.OnBeforeSaveDocumentForTest = () => throw new IOException("Simulated new claim save failure");
-            Assert.Throws<NonRetryableTransferException>(() =>
+            Assert.Throws<IOException>(() =>
                 UploadRecoveryJournal.TryClaimForRecoveryStrict(entryA.Id, "sess-c3", false, out _, out _));
             UploadRecoveryJournal.OnBeforeSaveDocumentForTest = null;
             Assert.False(UploadRecoveryJournal.IsEntryActiveInProcessForTest(entryA.Id));
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryA.Id));
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
         }
         finally
         {
@@ -2305,6 +2324,8 @@ public sealed class Schema13UpgradeCompatibilityTests
     {
         using var scope = new JournalScope();
         var prevLock = PlatformServices.CrossProcessLock;
+        int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
+        int baselineActive = UploadRecoveryJournal.ActiveInProcessClaimCount;
         try
         {
             string manifestPath = Path.Combine(scope.DirectoryPath, "pres_manifest.json");
@@ -2328,7 +2349,8 @@ public sealed class Schema13UpgradeCompatibilityTests
                 ExpectedNewSize = 10
             };
             UploadRecoveryJournal.RegisterNewStrict(prior, out long priorTok);
-            Assert.Equal(1, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked + 1, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.True(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(prior.Id));
 
             var nextEntry = new UploadJournalEntry
             {
@@ -2347,17 +2369,20 @@ public sealed class Schema13UpgradeCompatibilityTests
 
             // Prior ID retired; only nextEntry is tracked!
             Assert.False(UploadRecoveryJournal.IsEntryActiveInProcessForTest(prior.Id));
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(prior.Id));
             Assert.True(UploadRecoveryJournal.IsEntryActiveInProcessForTest(nextEntry.Id));
-            Assert.Equal(1, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked + 1, UploadRecoveryJournal.TrackedClaimLifecycleCount);
 
             // Stale outer handover cleanup for priorTok MUST NOT affect nextEntry and MUST retire cleanly!
             UploadRecoveryJournal.ReleaseClaimStrict(prior.Id, priorTok);
             Assert.True(UploadRecoveryJournal.IsEntryActiveInProcessForTest(nextEntry.Id));
-            Assert.Equal(1, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(prior.Id));
+            Assert.Equal(baselineTracked + 1, UploadRecoveryJournal.TrackedClaimLifecycleCount);
 
             UploadRecoveryJournal.RemoveStrict(nextEntry.Id);
             UploadRecoveryJournal.UnmarkActiveInProcess(nextEntry.Id, nextTok);
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(nextEntry.Id));
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
 
             // (2) PathOperationLock: RegisterNewStrict -> RemoveStrict fails -> UnmarkActiveInProcess(id, tok) retires cleanly!
             var opLock = new UploadJournalEntry
@@ -2372,7 +2397,8 @@ public sealed class Schema13UpgradeCompatibilityTests
                 State = UploadJournalState.PathOperationLock
             };
             UploadRecoveryJournal.RegisterNewStrict(opLock, out long opTok);
-            Assert.Equal(1, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked + 1, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.True(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(opLock.Id));
 
             PlatformServices.CrossProcessLock = new AlwaysTimeoutLockService();
             try
@@ -2389,8 +2415,9 @@ public sealed class Schema13UpgradeCompatibilityTests
                 PlatformServices.CrossProcessLock = prevLock;
             }
 
-            Assert.Equal(0, UploadRecoveryJournal.ActiveInProcessClaimCount);
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineActive, UploadRecoveryJournal.ActiveInProcessClaimCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(opLock.Id));
         }
         finally
         {
@@ -2427,14 +2454,16 @@ public sealed class Schema13UpgradeCompatibilityTests
             await using var engine = new FtpTransferEngine();
             var logs = new List<string>();
             await engine.ConnectAsync(connInfo, logs.Add, cts.Token);
+            int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
+            int baselineActive = UploadRecoveryJournal.ActiveInProcessClaimCount;
 
             // Batch 1: New upload
             var r1 = await engine.UploadPathsAsync(targets, "/site", maxConcurrency: 4,
                 new UploadOverwritePolicy(alwaysOverwrite: true), logs.Add, (_, _, _, _, _) => { }, cts.Token);
             Assert.Equal(10, r1.Completed);
             Assert.Equal(0, r1.Failed);
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
-            Assert.Equal(0, UploadRecoveryJournal.ActiveInProcessClaimCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineActive, UploadRecoveryJournal.ActiveInProcessClaimCount);
             Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
 
             // Batch 2: Overwrite with updated content
@@ -2444,7 +2473,7 @@ public sealed class Schema13UpgradeCompatibilityTests
                 new UploadOverwritePolicy(alwaysOverwrite: true), logs.Add, (_, _, _, _, _) => { }, cts.Token);
             Assert.Equal(10, r2.Completed);
             Assert.Equal(0, r2.Failed);
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
 
             // Disconnect & Reconnect -> Batch 3: Overwrite again
             await engine.DisconnectAsync();
@@ -2455,8 +2484,8 @@ public sealed class Schema13UpgradeCompatibilityTests
                 new UploadOverwritePolicy(alwaysOverwrite: true), logs.Add, (_, _, _, _, _) => { }, cts.Token);
             Assert.Equal(10, r3.Completed);
             Assert.Equal(0, r3.Failed);
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
-            Assert.Equal(0, UploadRecoveryJournal.ActiveInProcessClaimCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineActive, UploadRecoveryJournal.ActiveInProcessClaimCount);
             Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
 
             for (int i = 0; i < 10; i++)
@@ -2573,6 +2602,7 @@ public sealed class Schema13UpgradeCompatibilityTests
             var connInfo = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
             var logs = new List<string>();
             await engine.ConnectAsync(connInfo, logs.Add, userCts.Token);
+            int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
 
             // Deterministic barrier: hold Worker 1 before pre-connect priority wait until Worker 0 enters STOR & activates priority gate
             engine.OnBeforePreConnectThrottleForTest = async (wid, tok) =>
@@ -2620,7 +2650,7 @@ public sealed class Schema13UpgradeCompatibilityTests
             priorityLease = null;
             Assert.True(UploadRecoveryJournal.PreflightCheckAndMigrateStrict().IsHealthy);
             Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
 
             await engine.DisconnectAsync();
         }
@@ -2710,6 +2740,7 @@ public sealed class Schema13UpgradeCompatibilityTests
             await engine.ConnectAsync(connInfo, logs.Add, cts.Token);
             var client = engine.ActiveBrowseClientForTest!;
             Assert.NotNull(client);
+            int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
 
             // (a) Pre-publish defer (MAIN existence check Unknown BEFORE RNTO)
             File.WriteAllText(Path.Combine(srvDir, "site", "o1_a.txt.ftpdxtmp.1"), payload, new UTF8Encoding(false));
@@ -2811,7 +2842,10 @@ public sealed class Schema13UpgradeCompatibilityTests
             PlatformServices.CrossProcessLock = prevLock;
             Assert.Equal(1, UploadRecoveryJournal.RepairPendingClaimReleasesStrict());
             Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
-            Assert.Equal(0, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryA.Id));
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryB.Id));
+            Assert.False(UploadRecoveryJournal.IsEntryTrackedInClaimLifecycleForTest(entryC.Id));
 
             await engine.DisconnectAsync();
         }

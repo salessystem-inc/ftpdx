@@ -737,7 +737,7 @@ public class SetupForm : Form
     private readonly ToolTip _toolTip = new() { AutoPopDelay = 5000, InitialDelay = 300, ReshowDelay = 100 };
 
     // Header & chrome
-    private readonly Panel _headerPanel = new() { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly Panel _headerPanel = new() { Dock = DockStyle.Top, AutoSize = false };
     private TableLayoutPanel _headerGrid = null!;
     private readonly PictureBox _picEmblem = new() { SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
     private readonly Label _lblTitle = new() { AutoSize = true, BackColor = Color.Transparent };
@@ -750,7 +750,7 @@ public class SetupForm : Form
     private readonly StepIndicatorBar _stepBar = new() { Dock = DockStyle.Top };
 
     private readonly Panel _contentHost = new() { Dock = DockStyle.Fill, AutoScroll = true };
-    private readonly Panel _footerPanel = new() { Dock = DockStyle.Bottom, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly Panel _footerPanel = new() { Dock = DockStyle.Bottom, AutoSize = false };
     private TableLayoutPanel _footerGrid = null!;
     private FlowLayoutPanel _footerButtons = null!;
     private readonly Label _lblFooterHint = new() { AutoSize = true, BackColor = Color.Transparent };
@@ -984,8 +984,7 @@ public class SetupForm : Form
         _footerGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            AutoSize = false,
             BackColor = Color.Transparent,
             ColumnCount = 2,
             RowCount = 1,
@@ -994,7 +993,7 @@ public class SetupForm : Form
         };
         _footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         _footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        _footerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _footerGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         _lblFooterHint.Font = _smallFont;
         _lblFooterHint.Anchor = AnchorStyles.Left;
@@ -1004,7 +1003,7 @@ public class SetupForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.RightToLeft,
-            WrapContents = true,
+            WrapContents = false,
             BackColor = Color.Transparent,
             Anchor = AnchorStyles.Right,
             Margin = Padding.Empty,
@@ -1501,20 +1500,61 @@ public class SetupForm : Form
         _lblCompleteBody.MaximumSize = new Size(completeBodyW, 0);
         _lblCompletePath.MaximumSize = new Size(Math.Max(160, cardInnerW - S(24)), 0);
 
-        // v2.6.35 (P2-03): フッターのボタン最小幅を実利用可能幅へクランプし、狭幅・高 DPI (200%/250%) では
-        // 説明文とボタン群を縦 2 段へ自動再配置してボタン見切れを構造的に根絶する。
+        // v2.7.39: ヘッダー高さを実計測から明示設定し、高 DPI や狭幅でのサブタイトル折り返し見切れを防止する。
+        if (_headerGrid != null)
+        {
+            int headerPrefH = _headerGrid.GetPreferredSize(new Size(cw, 0)).Height;
+            int minHeaderH = Math.Max(S(78), _picEmblem.Height + _picEmblem.Margin.Vertical + _headerGrid.Padding.Vertical);
+            int targetHeaderH = Math.Max(minHeaderH, headerPrefH + S(4));
+            if (_headerPanel.Height != targetHeaderH)
+            {
+                _headerPanel.Height = targetHeaderH;
+            }
+        }
+
+        // v2.6.35 (P2-03) / v2.7.39:
+        // ・横並び時は _footerButtons.WrapContents = false を強制し、TableLayoutPanel の AutoSize 列計測で
+        //   「キャンセル」ボタンが「インストール開始」の下へ誤折り返しされてヒント文が下端で見切れる不具合を根絶する。
+        // ・_footerPanel の高さを AutoSize 任せにせず、実測したボタン高さ・ヒント高さ・上下余白から明示設定する。
         if (_footerGrid != null && _footerButtons != null)
         {
             int footerAvailW = Math.Max(120, cw - _footerPanel.Padding.Horizontal);
-            int maxSingleBtnW = Math.Max(80, footerAvailW - S(12));
-            _btnPrimary.MinimumSize = new Size(Math.Min(S(148), maxSingleBtnW), S(36));
+            int maxSingleBtnW = Math.Max(80, footerAvailW - S(8));
+            int btnMinH = S(36);
+            _btnPrimary.MinimumSize = new Size(Math.Min(S(148), maxSingleBtnW), btnMinH);
             _btnPrimary.MaximumSize = new Size(maxSingleBtnW, 0);
-            _btnSecondary.MinimumSize = new Size(Math.Min(S(100), maxSingleBtnW), S(36));
+            _btnSecondary.MinimumSize = new Size(Math.Min(S(100), maxSingleBtnW), btnMinH);
             _btnSecondary.MaximumSize = new Size(maxSingleBtnW, 0);
 
-            bool stackVertically = footerAvailW < S(520);
+            var prefPrimary = _btnPrimary.GetPreferredSize(Size.Empty);
+            int primaryW = Math.Clamp(Math.Max(_btnPrimary.MinimumSize.Width, prefPrimary.Width), 1, maxSingleBtnW);
+            int primaryH = Math.Max(btnMinH, prefPrimary.Height);
+
+            bool hasSecondary = _stage != SetupStage.Completed;
+            int secondaryW = 0;
+            int secondaryH = 0;
+            if (hasSecondary)
+            {
+                var prefSecondary = _btnSecondary.GetPreferredSize(Size.Empty);
+                secondaryW = Math.Clamp(Math.Max(_btnSecondary.MinimumSize.Width, prefSecondary.Width), 1, maxSingleBtnW);
+                secondaryH = Math.Max(btnMinH, prefSecondary.Height);
+            }
+
+            int btnGap = hasSecondary ? S(10) : 0;
+            int buttonsSingleRowW = primaryW + btnGap + secondaryW;
+            int buttonsSingleRowH = Math.Max(primaryH, secondaryH);
+            int hintGap = S(12);
+            int minHintSideBySideW = S(180);
+
+            bool stackVertically = footerAvailW < (buttonsSingleRowW + hintGap + minHintSideBySideW);
+            int targetFooterH;
             if (stackVertically)
             {
+                bool wrapButtons = hasSecondary && (buttonsSingleRowW > footerAvailW);
+                _footerButtons.WrapContents = wrapButtons;
+                _btnPrimary.Margin = wrapButtons ? Padding.Empty : (hasSecondary ? SPad(10, 0, 0, 0) : Padding.Empty);
+                _btnSecondary.Margin = wrapButtons ? SPad(0, 6, 0, 0) : Padding.Empty;
+
                 if (_footerGrid.ColumnCount != 1 || _footerGrid.RowCount != 2)
                 {
                     _footerGrid.SuspendLayout();
@@ -1531,12 +1571,24 @@ public class SetupForm : Form
                     _footerGrid.Controls.Add(_footerButtons, 0, 1);
                     _footerGrid.ResumeLayout(performLayout: true);
                 }
+
+                _lblFooterHint.Anchor = AnchorStyles.Left;
                 _lblFooterHint.Margin = SPad(0, 0, 0, 8);
                 _lblFooterHint.MaximumSize = new Size(footerAvailW, 0);
                 _footerButtons.MaximumSize = new Size(footerAvailW, 0);
+
+                int hintH = _lblFooterHint.GetPreferredSize(new Size(footerAvailW, 0)).Height;
+                int btnsH = wrapButtons ? (primaryH + secondaryH + S(8)) : buttonsSingleRowH;
+                int gridPrefH = _footerGrid.GetPreferredSize(new Size(footerAvailW, 0)).Height;
+                int contentH = Math.Max(gridPrefH, hintH + _lblFooterHint.Margin.Vertical + btnsH);
+                targetFooterH = contentH + _footerPanel.Padding.Vertical + S(6);
             }
             else
             {
+                _footerButtons.WrapContents = false;
+                _btnPrimary.Margin = hasSecondary ? SPad(10, 0, 0, 0) : Padding.Empty;
+                _btnSecondary.Margin = Padding.Empty;
+
                 if (_footerGrid.ColumnCount != 2 || _footerGrid.RowCount != 1)
                 {
                     _footerGrid.SuspendLayout();
@@ -1547,17 +1599,33 @@ public class SetupForm : Form
                     _footerGrid.RowCount = 1;
                     _footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
                     _footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-                    _footerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                    _footerGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
                     _footerButtons.Dock = DockStyle.None;
                     _footerButtons.Anchor = AnchorStyles.Right;
                     _footerGrid.Controls.Add(_lblFooterHint, 0, 0);
                     _footerGrid.Controls.Add(_footerButtons, 1, 0);
                     _footerGrid.ResumeLayout(performLayout: true);
                 }
+
+                int actualHintAvailW = Math.Max(120, footerAvailW - buttonsSingleRowW - hintGap - S(4));
+                _lblFooterHint.Anchor = AnchorStyles.Left;
                 _lblFooterHint.Margin = SPad(0, 0, 12, 0);
-                _lblFooterHint.MaximumSize = new Size(Math.Max(120, footerHintW), 0);
-                _footerButtons.MaximumSize = new Size(footerAvailW, 0);
+                _lblFooterHint.MaximumSize = new Size(actualHintAvailW, 0);
+                _footerButtons.MaximumSize = Size.Empty;
+
+                int hintH = _lblFooterHint.GetPreferredSize(new Size(actualHintAvailW, 0)).Height;
+                int rowH = Math.Max(hintH, buttonsSingleRowH);
+                targetFooterH = rowH + _footerPanel.Padding.Vertical + S(4);
             }
+
+            _footerPanel.MinimumSize = new Size(0, targetFooterH);
+            if (_footerPanel.Height != targetFooterH)
+            {
+                _footerPanel.Height = targetFooterH;
+            }
+            _footerButtons.PerformLayout();
+            _footerGrid.PerformLayout();
+            _footerPanel.PerformLayout();
         }
         else
         {
@@ -1801,6 +1869,8 @@ public class SetupForm : Form
 
         _btnSecondary.Visible = stage != SetupStage.Completed;
         UpdateFooterAndButtons();
+        UpdateWrapWidths();
+        PerformLayout();
     }
 
     private void StyleButton(Button btn, Color? accent = null, bool isActivePill = false)
@@ -2079,6 +2149,7 @@ public class SetupForm : Form
         }
 
         RefreshDirectoryStatus();
+        UpdateWrapWidths();
         PerformLayout();
     }
 
@@ -2360,5 +2431,47 @@ public class SetupForm : Form
                 MessageBoxIcon.Error);
             SwitchStage(SetupStage.Configure);
         }
+    }
+
+    // v2.7.39: WinForms 実 HWND レイアウト回帰テスト用（本番動作非変更・読取専用／レイアウト再実行のみ）
+    internal Panel HeaderPanelForTest => _headerPanel;
+    internal Panel ContentHostForTest => _contentHost;
+    internal Panel FooterPanelForTest => _footerPanel;
+    internal Label FooterHintLabelForTest => _lblFooterHint;
+    internal Button PrimaryButtonForTest => _btnPrimary;
+    internal Button SecondaryButtonForTest => _btnSecondary;
+    internal bool IsSecondaryButtonShownForStageForTest => _stage != SetupStage.Completed;
+    internal Rectangle GetControlBoundsInFooterPanelForTest(Control ctrl)
+    {
+        int x = ctrl.Left;
+        int y = ctrl.Top;
+        Control? cur = ctrl.Parent;
+        while (cur != null && !ReferenceEquals(cur, _footerPanel))
+        {
+            x += cur.Left;
+            y += cur.Top;
+            cur = cur.Parent;
+        }
+        return new Rectangle(x, y, ctrl.Width, ctrl.Height);
+    }
+    internal void ApplyLayoutForTest(int clientWidth, int clientHeight)
+    {
+        _ = Handle;
+        MinimumSize = Size.Empty;
+        MaximumSize = Size.Empty;
+        ClientSize = new Size(clientWidth, clientHeight);
+        UpdateWrapWidths();
+        PerformLayout();
+    }
+    internal void FitWindowToContentForTest()
+    {
+        _ = Handle;
+        ApplyDpiMetrics();
+        FitWindowToContent(centerOnScreen: false);
+    }
+    internal void SwitchToCompletedStageForTest()
+    {
+        SwitchStage(SetupStage.Completed);
+        ApplyLocalization();
     }
 }

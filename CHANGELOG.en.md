@@ -1,3 +1,23 @@
+## [2.7.39] - 2026-12-30
+
+### Fix Windows Setup Installer Footer Text Clipping & Button Mis-Wrapping
+- **`installer/SetupForm.cs`**:
+  - Explicitly set `_footerButtons.WrapContents = false` in side-by-side mode so WinForms `TableLayoutPanel` `AutoSize` probing no longer wraps the `Cancel` button below `Install Now`, which pushed `_lblFooterHint` vertically down and clipped it at the bottom edge of the window.
+  - Switched `_footerPanel` and `_headerPanel` from `AutoSize = true` (with `Dock = Fill` child tables) to deterministic height calculation from real `GetPreferredSize` metrics + DPI-scaled padding + safety margin, ensuring zero clipping across 100%–250% DPI, normal/narrow stacked widths, JA/EN, and Configure/Completed/Uninstall stages.
+  - Triggered `UpdateWrapWidths()` immediately on `SwitchStage()` and `ApplyLocalization()`.
+- **`tests/FTPDX.Tests/FTPDX.Tests.csproj` / `WindowsInstallerAndIntegrationTests.cs`**:
+  - Linked `installer/SetupForm.cs` and added real-HWND regression test `V2739_SetupForm_FooterLayout_NeverClipsHintOrSecondaryButtonAcrossNormalNarrowLanguagesAndModes` (Windows tests 47 -> 48; all 1,037 Core tests, Schema 14, and v2.7.37/v2.7.38 fixes remain intact).
+
+## [2.7.38] - 2026-12-30
+
+### Baseline-Relative & Per-ID Retirement Assertions for J1 Tests and `IOException` Match in `V2737_J1_C3` (1,037 Core Tests Full Pass)
+- **`src/FTPDX.Core/UploadRecoveryJournal.cs`**:
+  - Added read-only diagnostic helper `IsEntryTrackedInClaimLifecycleForTest(string entryId)` (no test-only clear helper; J1/R2 production logic and Schema 14 remain unchanged from v2.7.37).
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - Updated J1/R1/O1/R2-T04 lifecycle assertions to verify both zero net growth relative to test-start `baselineTracked` (unaffected by earlier xUnit tests that intentionally simulate mid-upload crashes without releasing) and per-ID absence via `IsEntryTrackedInClaimLifecycleForTest(id) == false`.
+  - Aligned `V2737_J1_C3` save-failure assertions to `Assert.Throws<IOException>` matching `SaveDocumentStrictUnlocked`.
+- All v2.7.37 J1/O1/R1/R2 production fixes, Journal Schema 14, and Manifest Schema 3 remain intact.
+
 ## [2.7.37] - 2026-12-29
 
 ### Fix v2.7.36 Review Finding J1 (P2) Safe Lifecycle Retirement of Claim Generation Records, Harden O1 Post-Publish `finally` Boundary & Expand Real-Path Integration Tests
