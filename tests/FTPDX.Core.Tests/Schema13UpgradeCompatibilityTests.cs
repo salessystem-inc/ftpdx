@@ -2884,9 +2884,13 @@ public sealed class Schema13UpgradeCompatibilityTests
         string expectedSha = Sha(newPayload);
 
         var prevLock = PlatformServices.CrossProcessLock;
-        string phase = "initial";
-        bool seenPreSwapMainProbe = false;
-        bool resumeRntoDone = false;
+        // Phase state machine (thread-safe via Volatile/Interlocked):
+        //   0 = initial upload & two-stage staging (MAIN -> .ftpdxold)
+        //   1 = staged old; fail EnsureMainStillAbsentBeforeFinalSwapAsync probes with 451 so Attempt 1 defers as OldStagedConfirmed
+        //   2 = Attempt 1 deferred ([遅延再検証キュー移行 logged); allow Attempt 2 ConfirmOverwriteIfExistsAsync (NotFound) + TryRecoverBlockingEntryForReuploadAsync RNTO (TEMP -> MAIN)
+        //   3 = Resume RNTO -> o1_e2e.txt issued; fail post-publish size verify (Unknown) and arm lock timeout on finally ReleaseClaimStrict!
+        int phase = 0;
+        int seenPreSwapMainProbe = 0;
         int faultArmed = 0;
         int storCount = 0;
         int rntoCount = 0;
@@ -2909,12 +2913,12 @@ public sealed class Schema13UpgradeCompatibilityTests
                     Interlocked.Increment(ref rntoCount);
                     if (arg.Contains(".ftpdxold", StringComparison.OrdinalIgnoreCase))
                     {
-                        phase = "staged_old_wait_preswap";
+                        Volatile.Write(ref phase, 1);
                     }
-                    else if (phase == "resume_allow_rnto_fail_post_verify" &&
-                             arg.Trim().EndsWith("/o1_e2e.txt", StringComparison.Ordinal))
+                    else if (Volatile.Read(ref phase) == 2 &&
+                             arg.Trim().EndsWith("o1_e2e.txt", StringComparison.Ordinal))
                     {
-                        resumeRntoDone = true;
+                        Volatile.Write(ref phase, 3);
                     }
                 }
                 else if (cmd == "DELE")
@@ -2934,26 +2938,20 @@ public sealed class Schema13UpgradeCompatibilityTests
                         return "550 File already exists";
                     }
                 }
-                if (phase == "staged_old_wait_preswap")
+                int curPhase = Volatile.Read(ref phase);
+                if (curPhase == 1)
                 {
-                    // After EnsureMainStillAbsentBeforeFinalSwapAsync has probed MAIN (seenPreSwapMainProbe == true),
-                    // the next MLST on .ftpdxtmp is deterministically TryRecoverBlockingEntryForReuploadAsync!
-                    if (seenPreSwapMainProbe && cmd == "MLST" && relPath.Contains(".ftpdxtmp", StringComparison.OrdinalIgnoreCase))
-                    {
-                        phase = "resume_allow_rnto_fail_post_verify";
-                        return null;
-                    }
                     if (cmd is "MLST" or "SIZE" && string.Equals(relPath, "/site/o1_e2e.txt", StringComparison.Ordinal))
                     {
-                        seenPreSwapMainProbe = true;
+                        Volatile.Write(ref seenPreSwapMainProbe, 1);
                         return "451 Temp unavailable pre-swap";
                     }
-                    if (seenPreSwapMainProbe && cmd is "MLSD" or "LIST")
+                    if (Volatile.Read(ref seenPreSwapMainProbe) != 0 && cmd is "MLSD" or "LIST")
                     {
                         return "451 Temp unavailable pre-swap";
                     }
                 }
-                else if (phase == "resume_allow_rnto_fail_post_verify" && resumeRntoDone)
+                else if (curPhase == 3)
                 {
                     if (cmd == "MLST" && string.Equals(relPath, "/site/o1_e2e.txt", StringComparison.Ordinal))
                     {
@@ -2977,7 +2975,16 @@ public sealed class Schema13UpgradeCompatibilityTests
             var connInfo = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
             await using var engine = new FtpTransferEngine();
             var logs = new List<string>();
-            await engine.ConnectAsync(connInfo, logs.Add, srvCts.Token);
+            Action<string> onLog = msg =>
+            {
+                lock (logs) logs.Add(msg);
+                if (Volatile.Read(ref phase) == 1 &&
+                    msg.Contains("[遅延再検証キュー移行", StringComparison.Ordinal))
+                {
+                    Volatile.Write(ref phase, 2);
+                }
+            };
+            await engine.ConnectAsync(connInfo, onLog, srvCts.Token);
             int baselineTracked = UploadRecoveryJournal.TrackedClaimLifecycleCount;
 
             var uploadTask = engine.UploadPathsAsync(
@@ -2985,7 +2992,7 @@ public sealed class Schema13UpgradeCompatibilityTests
                 "/site",
                 maxConcurrency: 1,
                 new UploadOverwritePolicy(alwaysOverwrite: true),
-                logs.Add,
+                onLog,
                 (_, _, _, _, _) => { },
                 srvCts.Token);
 
@@ -2993,7 +3000,8 @@ public sealed class Schema13UpgradeCompatibilityTests
             Assert.Same(uploadTask, finished);
 
             var res = await uploadTask;
-            Assert.True(res.BlockedByJournal);
+            Assert.True(res.BlockedByJournal,
+                $"Expected BlockedByJournal=true (phase={Volatile.Read(ref phase)}, stor={Volatile.Read(ref storCount)}, rnto={Volatile.Read(ref rntoCount)}, completed={res.Completed}, failed={res.Failed}, pubPending={res.PublishedPendingVerifyCount}, fatal={res.FatalAbortReason})");
             Assert.Equal(JournalLoadFailureKind.IoOrPermissionError, res.JournalFailureKind);
             Assert.Equal(0, res.Completed);
             Assert.Equal(0, res.Failed);
@@ -3016,8 +3024,9 @@ public sealed class Schema13UpgradeCompatibilityTests
             Assert.Equal(0, Volatile.Read(ref deleCount));
             Assert.Equal(newPayload, File.ReadAllText(Path.Combine(srvDir, "site", "o1_e2e.txt"), Encoding.UTF8));
 
-            // Restore lock -> pending claim repair resolves cleanly with zero lifecycle leak
+            // Restore lock -> pending claim repair & deferred batch finalization resolve cleanly with zero lifecycle leak
             PlatformServices.CrossProcessLock = prevLock;
+            using (UploadRecoveryJournal.BeginBatchScope()) { }
             Assert.True(UploadRecoveryJournal.PreflightCheckAndMigrateStrict().IsHealthy);
             Assert.Equal(0, UploadRecoveryJournal.PendingClaimReleaseRepairCount);
             Assert.Equal(baselineTracked, UploadRecoveryJournal.TrackedClaimLifecycleCount);

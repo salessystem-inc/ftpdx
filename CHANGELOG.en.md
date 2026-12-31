@@ -1,3 +1,10 @@
+## [2.7.42] - 2026-12-31
+
+### Fix `V2740_O1` Deferred-Resume Phase Transition in Test Fixture (1,043 Core / 49 Windows Tests Full Pass, Production Code Unchanged)
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - Updated `V2740_O1_ProductionUploadPathsAsync_TempResumeRntoAndFinallyReleaseFault_ClassifiesAsPublishedPendingVerifyOnce` to advance its loopback FTP fault phase immediately when Attempt 1 enters the deferred reverify queue (`[遅延再検証キュー移行`), preventing the 451 pre-swap reply from leaking into Attempt 2's `ConfirmOverwriteIfExistsAsync` probe before `TryRecoverBlockingEntryForReuploadAsync` executes `RNTO` and hits the `finally` `ReleaseClaimStrict` fault.
+- Production code (`src/`, `installer/`, `MainForm.cs`), Journal Schema 14, and Manifest Schema 3 remain unchanged from v2.7.40 / v2.7.41.
+
 ## [2.7.41] - 2026-12-31
 
 ### Fix `V2740_O1` Loopback FTP Test Fixture for Two-Stage Staging (1,043 Core / 49 Windows Tests Full Pass, Production Code Unchanged)

@@ -1,3 +1,11 @@
+## [2.7.42] - 2026-12-31
+
+### `V2740_O1` 本番貫通テストの遅延再開フェーズ切替修正（Core 1,043 件・Windows 49 件全合格対応・本番コード非変更）
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `V2740_O1_ProductionUploadPathsAsync_TempResumeRntoAndFinallyReleaseFault_ClassifiesAsPublishedPendingVerifyOnce` において、初回試行の `OldStagedConfirmed` 遅延移行（`[遅延再検証キュー移行` ログ）直後にテストフェーズを切替済み状態（`phase = 2`）へ進めるよう修正。
+  - これにより 2 秒後の再入時に先行する `ConfirmOverwriteIfExistsAsync` へ誤って `451` が返る現象を解消し、`TryRecoverBlockingEntryForReuploadAsync` → 実 `RNTO`（`TEMP -> MAIN`）→ 公開後確認不明＋`finally` `ReleaseClaimStrict` 障害 → 最終 `TransferResult`（`PublishedPendingVerifyCount == 1`・`Failed == 0`）の本番経路へ確実に到達するよう整合。
+- 本番コード（`src/`・`installer/`・`MainForm.cs`）・Schema 14・保全マニフェスト Schema 3 は v2.7.40 / v2.7.41 から非変更。
+
 ## [2.7.41] - 2026-12-31
 
 ### `V2740_O1` 本番貫通テストのループバック FTP サーバー設定修正（Core 1,043 件・Windows 49 件全合格対応・本番コード非変更）
