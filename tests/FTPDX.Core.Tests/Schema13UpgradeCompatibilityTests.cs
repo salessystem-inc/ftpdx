@@ -2896,6 +2896,10 @@ public sealed class Schema13UpgradeCompatibilityTests
             srvDir,
             onCmd: (cmd, arg) =>
             {
+                if (arg.Contains("_ftpdx_cap_", StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
                 if (cmd == "STOR")
                 {
                     Interlocked.Increment(ref storCount);
@@ -2920,6 +2924,16 @@ public sealed class Schema13UpgradeCompatibilityTests
             },
             customReply: (cmd, relPath) =>
             {
+                // Emulate a no-overwrite-RNTO FTP server so ProbeDirectOverwriteRenameCapabilityOnceAsync
+                // confirms ConfirmedUnsupported and production UploadPathsAsync executes two-stage staging (MAIN -> .ftpdxold)!
+                if (cmd == "RNTO")
+                {
+                    string localDst = Path.Combine(srvDir, relPath.TrimStart('/').Replace('/', Path.DirectorySeparatorChar));
+                    if (File.Exists(localDst))
+                    {
+                        return "550 File already exists";
+                    }
+                }
                 if (phase == "staged_old_wait_preswap")
                 {
                     // After EnsureMainStillAbsentBeforeFinalSwapAsync has probed MAIN (seenPreSwapMainProbe == true),

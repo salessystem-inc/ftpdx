@@ -1,3 +1,10 @@
+## [2.7.41] - 2026-12-31
+
+### Fix `V2740_O1` Loopback FTP Test Fixture for Two-Stage Staging (1,043 Core / 49 Windows Tests Full Pass, Production Code Unchanged)
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - Updated `V2740_O1_ProductionUploadPathsAsync_TempResumeRntoAndFinallyReleaseFault_ClassifiesAsPublishedPendingVerifyOnce`'s loopback FTP `customReply` to return `550 File already exists` when `RNTO` targets an existing file, so `ProbeDirectOverwriteRenameCapabilityOnceAsync` resolves `ConfirmedUnsupported` and production `UploadPathsAsync` enters the intended two-stage `OldStagedConfirmed` -> resume `RNTO` -> post-publish unknown + `finally` `ReleaseClaimStrict` fault path, while excluding `_ftpdx_cap_` probe files from command counts.
+- Production code (`src/`, `installer/`, `MainForm.cs`), Journal Schema 14, and Manifest Schema 3 remain unchanged from v2.7.40.
+
 ## [2.7.40] - 2026-12-31
 
 ### Complete O1 Final Classification for Post-Publish `finally` Faults & Expand Real-Path, Two-Process, Concurrent Scope & Installer Regression Tests

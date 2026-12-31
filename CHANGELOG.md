@@ -1,3 +1,11 @@
+## [2.7.41] - 2026-12-31
+
+### `V2740_O1` 本番貫通テストのループバック FTP サーバー設定修正（Core 1,043 件・Windows 49 件全合格対応・本番コード非変更）
+- **`tests/FTPDX.Core.Tests/Schema13UpgradeCompatibilityTests.cs`**:
+  - `V2740_O1_ProductionUploadPathsAsync_TempResumeRntoAndFinallyReleaseFault_ClassifiesAsPublishedPendingVerifyOnce` で、ループバック FTP サーバーが既存ファイルへの直接 `RNTO` 上書きを許可していたため `ProbeDirectOverwriteRenameCapabilityOnceAsync` が `ConfirmedSupported` と判定し二段階退避（`MAIN -> .ftpdxold`）に入らず正常完了していた点を修正。
+  - テスト用 `customReply` で既存先への `RNTO` を `550 File already exists` 拒否にして実際の二段階切替経路（`OldStagedConfirmed` → 遅延再開 `RNTO` → 公開後確認不明＋`finally` `ReleaseClaimStrict` 障害）へ到達させ、能力プローブ一時ファイル（`_ftpdx_cap_`）をテストのコマンド件数カウントから除外。
+- 本番コード（`src/`・`installer/`・`MainForm.cs`）・Schema 14・保全マニフェスト Schema 3 は v2.7.40 から非変更。
+
 ## [2.7.40] - 2026-12-31
 
 ### O1 公開後 `finally` 障害の最終分類反映＆回帰・実 2 プロセス・並行スコープ・インストーラー統合テスト拡充
